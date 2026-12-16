@@ -5,9 +5,7 @@ use azalea::{
     block::BlockStates,
     entity::{Physics, dimensions::EntityDimensions, inventory::Inventory},
     interact::pick::HitResultComponent,
-    mining::{
-        MineBlockPos, MineDelay, MineProgress, Mining, MiningQueued, StopMiningBlockEvent,
-    },
+    mining::{MineBlockPos, MineDelay, MineProgress, Mining, MiningQueued, StopMiningBlockEvent},
     pathfinder::{PathfinderOpts, astar::PathfinderTimeout, goals::RadiusGoal},
     registry::builtin::BlockKind,
 };
@@ -57,15 +55,46 @@ pub fn is_fluid_or_unbreakable(kind: BlockKind) -> bool {
     )
 }
 
-pub fn is_safe_to_mine(bot: &Client, pos: BlockPos) -> bool {
-    let Ok(world) = bot.world() else {
+pub fn is_gravity_hazard_block(kind: BlockKind) -> bool {
+    matches!(
+        kind,
+        BlockKind::Sand
+            | BlockKind::RedSand
+            | BlockKind::Gravel
+            | BlockKind::SuspiciousSand
+            | BlockKind::SuspiciousGravel
+            | BlockKind::Anvil
+            | BlockKind::ChippedAnvil
+            | BlockKind::DamagedAnvil
+            | BlockKind::PointedDripstone
+            | BlockKind::DragonEgg
+            | BlockKind::WhiteConcretePowder
+            | BlockKind::OrangeConcretePowder
+            | BlockKind::MagentaConcretePowder
+            | BlockKind::LightBlueConcretePowder
+            | BlockKind::YellowConcretePowder
+            | BlockKind::LimeConcretePowder
+            | BlockKind::PinkConcretePowder
+            | BlockKind::GrayConcretePowder
+            | BlockKind::LightGrayConcretePowder
+            | BlockKind::CyanConcretePowder
+            | BlockKind::PurpleConcretePowder
+            | BlockKind::BlueConcretePowder
+            | BlockKind::BrownConcretePowder
+            | BlockKind::GreenConcretePowder
+            | BlockKind::RedConcretePowder
+            | BlockKind::BlackConcretePowder
+    )
+}
+
+pub fn is_safe_to_mine_at(
+    get_block: impl Fn(BlockPos) -> Option<BlockKind>,
+    bot_block: Option<BlockPos>,
+    pos: BlockPos,
+) -> bool {
+    let Some(kind) = get_block(pos) else {
         return false;
     };
-    let w = world.read();
-    let Some(state) = w.get_block_state(pos) else {
-        return false;
-    };
-    let kind = state.to_trait().as_block_kind();
     if is_fluid_or_unbreakable(kind) {
         return false;
     }
@@ -80,39 +109,61 @@ pub fn is_safe_to_mine(bot: &Client, pos: BlockPos) -> bool {
         pos.west(1),
     ];
     for n in neighbors {
-        if let Some(n_state) = w.get_block_state(n) {
-            let n_kind = n_state.to_trait().as_block_kind();
-            if matches!(n_kind, BlockKind::Lava | BlockKind::Water) {
-                return false;
-            }
+        if let Some(n_kind) = get_block(n)
+            && matches!(n_kind, BlockKind::Lava | BlockKind::Water)
+        {
+            return false;
         }
+    }
+
+    // Reject cave-in hazards directly above target
+    if get_block(pos.up(1)).is_some_and(is_gravity_hazard_block) {
+        return false;
+    }
+
+    // Reject targets adjacent to lava or over/next to > 3-block fall drops
+    if !movement::is_target_safe_at(&get_block, pos) {
+        return false;
     }
 
     // Prevent digging directly under our own feet into a drop/air gap
-    if let Ok(bot_vec) = bot.position() {
-        let bot_block: BlockPos = bot_vec.into();
-        if pos == bot_block.down(1) {
-            let below_empty = w
-                .get_block_state(pos.down(1))
-                .map(|s| s.to_trait().as_block_kind())
-                .is_none_or(|k| matches!(k, BlockKind::Air | BlockKind::CaveAir | BlockKind::Lava));
-            if below_empty {
-                return false;
-            }
-        }
+    if bot_block.is_some_and(|bb| pos == bb.down(1))
+        && get_block(pos.down(1)).is_none_or(movement::is_empty_for_fall)
+    {
+        return false;
+    }
+
+    // Prevent breaking a walkable block that exposes a > 3-block pit from an adjacent ledge
+    if get_block(pos.up(1)).is_some_and(movement::is_empty_for_fall)
+        && movement::air_column_depth_below(&get_block, pos, 3) >= 3
+        && [pos.north(1), pos.south(1), pos.east(1), pos.west(1)]
+            .into_iter()
+            .any(|adj| get_block(adj).is_some_and(|k| !movement::is_empty_for_fall(k)))
+    {
+        return false;
     }
 
     true
+}
+
+pub fn is_safe_to_mine(bot: &Client, pos: BlockPos) -> bool {
+    let Ok(world) = bot.world() else {
+        return false;
+    };
+    let bot_block = bot.position().ok().map(BlockPos::from);
+    let w = world.read();
+    is_safe_to_mine_at(
+        |p| w.get_block_state(p).map(|s| s.to_trait().as_block_kind()),
+        bot_block,
+        pos,
+    )
 }
 
 /// Immediately halts any active or queued block mining on the bot.
 pub fn stop_mining(bot: &Client) {
     let mut ecs = bot.ecs.write();
     let entity = bot.entity;
-    let has_mine_pos = ecs
-        .get::<MineBlockPos>(entity)
-        .and_then(|p| p.0)
-        .is_some();
+    let has_mine_pos = ecs.get::<MineBlockPos>(entity).and_then(|p| p.0).is_some();
     let has_mining = ecs.get::<Mining>(entity).is_some();
     let has_queued = ecs.get::<MiningQueued>(entity).is_some();
 
@@ -136,10 +187,7 @@ fn log_mining_diagnostics(bot: &Client, pos: BlockPos, reason: &str) {
         .tab_list()
         .ok()
         .and_then(|tl| tl.get(&bot.uuid()).map(|p| p.gamemode));
-    let world_block = bot
-        .world()
-        .ok()
-        .and_then(|w| w.read().get_block_state(pos));
+    let world_block = bot.world().ok().and_then(|w| w.read().get_block_state(pos));
     let ecs = bot.ecs.read();
     let e = bot.entity;
     let progress = ecs.get::<MineProgress>(e).map(|p| p.0);
@@ -147,7 +195,9 @@ fn log_mining_diagnostics(bot: &Client, pos: BlockPos, reason: &str) {
     let mine_pos = ecs.get::<MineBlockPos>(e).and_then(|p| p.0);
     let mining = ecs.get::<Mining>(e).cloned();
     let on_ground = ecs.get::<Physics>(e).map(|p| p.on_ground());
-    let hit = ecs.get::<HitResultComponent>(e).map(|h| format!("{:?}", **h));
+    let hit = ecs
+        .get::<HitResultComponent>(e)
+        .map(|h| format!("{:?}", **h));
     let held = ecs
         .get::<Inventory>(e)
         .map(|inv| format!("slot={} {:?}", inv.selected_hotbar_slot, inv.held_item()));
@@ -174,7 +224,10 @@ pub async fn mine_block_at(
     expected_gen: u64,
     pos: BlockPos,
 ) -> MineOutcome {
-    if state.is_cancelled(expected_gen) || !is_safe_to_mine(bot, pos) {
+    if state.is_paused_or_cancelled(expected_gen) {
+        return MineOutcome::SkippedOrCancelled;
+    }
+    if !is_safe_to_mine(bot, pos) {
         return MineOutcome::Unreachable;
     }
 
@@ -190,7 +243,7 @@ pub async fn mine_block_at(
 
     // Allow up to 3 pathing legs if A* returns partial paths while digging toward an ore.
     for _leg in 0..3 {
-        if state.is_cancelled(expected_gen) {
+        if state.is_paused_or_cancelled(expected_gen) {
             stop_mining(bot);
             return MineOutcome::SkippedOrCancelled;
         }
@@ -218,7 +271,7 @@ pub async fn mine_block_at(
         .await;
         // Clear any leftover pathfinder mining state before we mine the target ourselves.
         stop_mining(bot);
-        if !ok || state.is_cancelled(expected_gen) {
+        if !ok || state.is_paused_or_cancelled(expected_gen) {
             return MineOutcome::SkippedOrCancelled;
         }
 
@@ -253,7 +306,7 @@ pub async fn mine_block_at(
     if let Err(hint) = equipment::select_best_tool_for_block(bot, current_state).await {
         return MineOutcome::BlockedNeedsTool(hint);
     }
-    if state.is_cancelled(expected_gen) {
+    if state.is_paused_or_cancelled(expected_gen) {
         return MineOutcome::SkippedOrCancelled;
     }
 
@@ -261,7 +314,7 @@ pub async fn mine_block_at(
     // before initiating mining so StartDestroyBlock uses a valid face direction.
     bot.look_at(pos.center());
     bot.wait_updates(2).await;
-    if state.is_cancelled(expected_gen) {
+    if state.is_paused_or_cancelled(expected_gen) {
         return MineOutcome::SkippedOrCancelled;
     }
 
@@ -276,7 +329,7 @@ pub async fn mine_block_at(
     let mut inactive_ticks = 0_u32;
 
     for total_ticks in 0..400_u32 {
-        if state.is_cancelled(expected_gen) {
+        if state.is_paused_or_cancelled(expected_gen) {
             stop_mining(bot);
             return MineOutcome::SkippedOrCancelled;
         }
@@ -298,9 +351,7 @@ pub async fn mine_block_at(
             let ecs = bot.ecs.read();
             let active = ecs.get::<Mining>(bot.entity).is_some()
                 || ecs.get::<MiningQueued>(bot.entity).is_some();
-            let prog = ecs
-                .get::<MineProgress>(bot.entity)
-                .map_or(0.0, |p| p.0);
+            let prog = ecs.get::<MineProgress>(bot.entity).map_or(0.0, |p| p.0);
             (active, prog)
         };
 
@@ -352,12 +403,23 @@ pub async fn mine_step(
     task: &mut MineTask,
 ) -> bool {
     if let Some(exact) = task.exact_pos {
-        if let MineOutcome::BlockedNeedsTool(hint) =
-            mine_block_at(bot, state, expected_gen, exact).await
-        {
-            let msg = format!("Cannot mine block at {exact:?}: I need {hint}.");
-            warn!("{msg}");
-            bot.chat(&msg);
+        match mine_block_at(bot, state, expected_gen, exact).await {
+            MineOutcome::Mined => {
+                crate::pickup::maybe_auto_pickup_after_break(
+                    bot,
+                    state,
+                    expected_gen,
+                    exact.center(),
+                    true,
+                )
+                .await;
+            }
+            MineOutcome::BlockedNeedsTool(hint) => {
+                let msg = format!("Cannot mine block at {exact:?}: I need {hint}.");
+                warn!("{msg}");
+                bot.chat(&msg);
+            }
+            MineOutcome::Unreachable | MineOutcome::SkippedOrCancelled => {}
         }
         return false;
     }
@@ -409,17 +471,31 @@ pub async fn mine_step(
 
     match mine_block_at(bot, state, expected_gen, target).await {
         MineOutcome::Mined => {
-            if let Some(rem) = &mut task.remaining {
+            let final_block = if let Some(rem) = &mut task.remaining {
                 *rem = rem.saturating_sub(1);
-                if *rem == 0 {
-                    bot.chat(&format!("Finished mining {:?}.", task.block));
-                    return false;
-                }
+                *rem == 0
+            } else {
+                false
+            };
+            crate::pickup::maybe_auto_pickup_after_break(
+                bot,
+                state,
+                expected_gen,
+                target.center(),
+                final_block,
+            )
+            .await;
+            if final_block {
+                bot.chat(format!("Finished mining {:?}.", task.block));
+                return false;
             }
             true
         }
         MineOutcome::Unreachable => {
-            warn!("Could not reach {:?} at {target:?}; skipping to next.", task.block);
+            warn!(
+                "Could not reach {:?} at {target:?}; skipping to next.",
+                task.block
+            );
             task.skipped_positions.push(target);
             true
         }
@@ -430,5 +506,109 @@ pub async fn mine_step(
             false
         }
         MineOutcome::SkippedOrCancelled => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::HashMap;
+
+    use super::*;
+
+    fn lookup_with_floor(
+        overrides: &HashMap<BlockPos, BlockKind>,
+        floor_y: i32,
+        p: BlockPos,
+    ) -> Option<BlockKind> {
+        if let Some(&k) = overrides.get(&p) {
+            return Some(k);
+        }
+        if p.y <= floor_y {
+            Some(BlockKind::Stone)
+        } else {
+            Some(BlockKind::Air)
+        }
+    }
+
+    #[test]
+    fn safe_to_mine_rejects_lava_water_cave_ins_and_drops() {
+        let pos = BlockPos::new(0, 64, 0);
+        let mut world = HashMap::new();
+        world.insert(pos, BlockKind::IronOre);
+
+        // Safe iron ore on stone floor
+        assert!(is_safe_to_mine_at(
+            |p| lookup_with_floor(&world, 63, p),
+            Some(BlockPos::new(2, 64, 0)),
+            pos
+        ));
+
+        // Adjacent lava -> unsafe
+        let mut lava = world.clone();
+        lava.insert(pos.north(1), BlockKind::Lava);
+        assert!(!is_safe_to_mine_at(
+            |p| lookup_with_floor(&lava, 63, p),
+            None,
+            pos
+        ));
+
+        // Adjacent water -> unsafe
+        let mut water = world.clone();
+        water.insert(pos.west(1), BlockKind::Water);
+        assert!(!is_safe_to_mine_at(
+            |p| lookup_with_floor(&water, 63, p),
+            None,
+            pos
+        ));
+
+        // Cave-in hazards directly above -> unsafe
+        for hazard in [
+            BlockKind::Sand,
+            BlockKind::RedSand,
+            BlockKind::Gravel,
+            BlockKind::WhiteConcretePowder,
+            BlockKind::Anvil,
+            BlockKind::PointedDripstone,
+        ] {
+            let mut cave_in = world.clone();
+            cave_in.insert(pos.up(1), hazard);
+            assert!(
+                !is_safe_to_mine_at(|p| lookup_with_floor(&cave_in, 63, p), None, pos),
+                "expected cave-in rejection for {hazard:?}"
+            );
+        }
+
+        // Digging directly under own feet into air gap -> unsafe
+        let mut under_feet = HashMap::new();
+        under_feet.insert(pos, BlockKind::Stone);
+        under_feet.insert(pos.down(1), BlockKind::Air);
+        assert!(!is_safe_to_mine_at(
+            |p| lookup_with_floor(&under_feet, 62, p),
+            Some(pos.up(1)),
+            pos
+        ));
+
+        // Breaking floor with 3 air blocks below next to solid ledge exposes a 4-block drop -> unsafe
+        let mut pit_floor = HashMap::new();
+        pit_floor.insert(pos, BlockKind::Stone);
+        pit_floor.insert(pos.east(1), BlockKind::Stone);
+        for dy in 1..=3 {
+            pit_floor.insert(pos.down(dy), BlockKind::Air);
+        }
+        assert!(!is_safe_to_mine_at(
+            |p| lookup_with_floor(&pit_floor, 60, p),
+            Some(pos.east(1).up(1)),
+            pos
+        ));
+
+        // Block over a 4-block air column -> unsafe
+        let mut chasm_block = HashMap::new();
+        let high = BlockPos::new(0, 68, 0);
+        chasm_block.insert(high, BlockKind::Stone);
+        assert!(!is_safe_to_mine_at(
+            |p| lookup_with_floor(&chasm_block, 63, p),
+            None,
+            high
+        ));
     }
 }

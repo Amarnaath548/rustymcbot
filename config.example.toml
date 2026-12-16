@@ -24,6 +24,12 @@ creeper_kite_distance = 4.5
 eat_health_threshold = 14.0
 eat_hunger_threshold = 14
 attack_cooldown_threshold = 0.95
+# Radius (clamped to 1.0..=24.0) to collect nearby dropped items
+pickup_radius = 8.0
+auto_pickup = true
+# Health thresholds for combat retreat and recovery
+retreat_health = 8.0
+recover_health = 16.0
 
 [stations]
 # Optional saved block coordinates [x, y, z]; can also be set in-game via !setbed, !setsupply, !setdropoff

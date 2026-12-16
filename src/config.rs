@@ -4,7 +4,7 @@ use azalea::BlockPos;
 use eyre::WrapErr;
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Clone, Deserialize, Serialize)]
+#[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct BotConfig {
     pub connection: ConnectionConfig,
     pub owners: OwnersConfig,
@@ -40,6 +40,10 @@ pub struct OwnersConfig {
     pub command_prefix: String,
 }
 
+pub const PICKUP_RADIUS_MIN: f64 = 1.0;
+pub const PICKUP_RADIUS_MAX: f64 = 24.0;
+pub const DEFAULT_PICKUP_RADIUS: f64 = 8.0;
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 #[serde(default)]
 pub struct BehaviorConfig {
@@ -53,6 +57,10 @@ pub struct BehaviorConfig {
     pub eat_health_threshold: f32,
     pub eat_hunger_threshold: u32,
     pub attack_cooldown_threshold: f32,
+    pub pickup_radius: f64,
+    pub auto_pickup: bool,
+    pub retreat_health: f32,
+    pub recover_health: f32,
 }
 
 #[derive(Debug, Clone, Deserialize, Serialize)]
@@ -108,6 +116,21 @@ impl Default for BehaviorConfig {
             eat_health_threshold: 14.0,
             eat_hunger_threshold: 14,
             attack_cooldown_threshold: 0.95,
+            pickup_radius: DEFAULT_PICKUP_RADIUS,
+            auto_pickup: true,
+            retreat_health: 8.0,
+            recover_health: 16.0,
+        }
+    }
+}
+
+impl BehaviorConfig {
+    pub fn clamped_pickup_radius(&self) -> f64 {
+        if self.pickup_radius.is_finite() {
+            self.pickup_radius
+                .clamp(PICKUP_RADIUS_MIN, PICKUP_RADIUS_MAX)
+        } else {
+            DEFAULT_PICKUP_RADIUS
         }
     }
 }
@@ -134,18 +157,6 @@ impl Default for LoggingConfig {
     }
 }
 
-impl Default for BotConfig {
-    fn default() -> Self {
-        Self {
-            connection: ConnectionConfig::default(),
-            owners: OwnersConfig::default(),
-            behavior: BehaviorConfig::default(),
-            stations: StationsConfig::default(),
-            logging: LoggingConfig::default(),
-        }
-    }
-}
-
 impl StationsConfig {
     pub fn bed_pos(&self) -> Option<BlockPos> {
         self.bed.map(|[x, y, z]| BlockPos::new(x, y, z))
@@ -167,14 +178,14 @@ impl BotConfig {
         }
         let raw = std::fs::read_to_string(path)
             .wrap_err_with(|| format!("Failed to read {}", path.display()))?;
-        let cfg: Self = toml::from_str(&raw)
-            .wrap_err_with(|| format!("Failed to parse {}", path.display()))?;
+        let cfg: Self =
+            toml::from_str(&raw).wrap_err_with(|| format!("Failed to parse {}", path.display()))?;
         Ok(cfg)
     }
 
     pub fn save(&self, path: &Path) -> eyre::Result<()> {
-        let serialized = toml::to_string_pretty(self)
-            .wrap_err("Failed to serialize BotConfig to TOML")?;
+        let serialized =
+            toml::to_string_pretty(self).wrap_err("Failed to serialize BotConfig to TOML")?;
         // Write to a temp file then rename so a crash can't leave a truncated config.
         let tmp = path.with_extension("toml.tmp");
         std::fs::write(&tmp, serialized)
@@ -189,5 +200,60 @@ impl BotConfig {
             .trusted
             .iter()
             .any(|u| u.eq_ignore_ascii_case(username))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn behavior_config_defaults_include_pickup_and_retreat() {
+        let cfg = BehaviorConfig::default();
+        assert_eq!(cfg.pickup_radius, 8.0);
+        assert!(cfg.auto_pickup);
+        assert_eq!(cfg.retreat_health, 8.0);
+        assert_eq!(cfg.recover_health, 16.0);
+    }
+
+    #[test]
+    fn behavior_config_partial_toml_uses_defaults() {
+        let raw = r#"
+[connection]
+server = "127.0.0.1:25565"
+
+[owners]
+trusted = ["Alice"]
+
+[behavior]
+aggro_range = 10.0
+"#;
+        let parsed: BotConfig = toml::from_str(raw).expect("valid partial config");
+        assert_eq!(parsed.behavior.aggro_range, 10.0);
+        assert_eq!(parsed.behavior.pickup_radius, 8.0);
+        assert!(parsed.behavior.auto_pickup);
+        assert_eq!(parsed.behavior.retreat_health, 8.0);
+        assert_eq!(parsed.behavior.recover_health, 16.0);
+    }
+
+    #[test]
+    fn clamped_pickup_radius_clamps_and_handles_non_finite() {
+        let mut cfg = BehaviorConfig {
+            pickup_radius: 0.25,
+            ..BehaviorConfig::default()
+        };
+        assert_eq!(cfg.clamped_pickup_radius(), 1.0);
+
+        cfg.pickup_radius = 64.0;
+        assert_eq!(cfg.clamped_pickup_radius(), 24.0);
+
+        cfg.pickup_radius = 12.5;
+        assert_eq!(cfg.clamped_pickup_radius(), 12.5);
+
+        cfg.pickup_radius = f64::NAN;
+        assert_eq!(cfg.clamped_pickup_radius(), 8.0);
+
+        cfg.pickup_radius = f64::INFINITY;
+        assert_eq!(cfg.clamped_pickup_radius(), 8.0);
     }
 }

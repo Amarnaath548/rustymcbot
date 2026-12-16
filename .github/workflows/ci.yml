@@ -1,0 +1,43 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+env:
+  CARGO_TERM_COLOR: always
+  # Override rust-toolchain.toml (`channel = "nightly"`) in CI so GitHub Actions
+  # runs against the exact pinned dated nightly without requiring local downloads.
+  RUSTUP_TOOLCHAIN: nightly-2026-12-15
+
+jobs:
+  check:
+    name: Format, Clippy, and Test
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      # CI pins nightly-2026-12-15 (rustc 1.102.0-nightly 2026-12-14) for
+      # reproducible builds with pinned Azalea rev db5c858, while local
+      # rust-toolchain.toml keeps `nightly` to avoid extra toolchain downloads.
+      # ubuntu-latest builds without MinGW workarounds (nanosleep64 in
+      # src/main.rs is gated to windows/gnu).
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: nightly-2026-12-15
+          components: rustfmt, clippy
+
+      - name: Cache Cargo dependencies and build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --check
+
+      - name: Run Clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Run unit tests
+        run: cargo test

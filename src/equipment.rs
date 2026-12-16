@@ -243,7 +243,49 @@ pub fn is_keep_item(stack: &ItemStack) -> bool {
         || armor_score(stack, ArmorSlot::Boots).is_some()
         || food_score(stack).is_some()
         || data.kind == ItemKind::Shield
+        || data.kind == ItemKind::TotemOfUndying
         || data.kind == ItemKind::Torch
+}
+
+pub fn slots_have_totem(slots: &[ItemStack]) -> bool {
+    (PLAYER_MAIN_START..=PLAYER_OFFHAND)
+        .filter_map(|idx| slots.get(idx))
+        .any(|stack| stack.kind() == ItemKind::TotemOfUndying)
+}
+
+pub fn has_totem(bot: &Client) -> bool {
+    let Ok(menu) = bot.menu() else {
+        return false;
+    };
+    slots_have_totem(&menu.slots())
+}
+
+/// Returns the inventory slot index to swap into `PLAYER_OFFHAND` (`SwapClick` target 40).
+/// Prioritizes `TotemOfUndying` (even swapping out a `Shield`), falling back to `Shield`
+/// only when no totem is available and offhand is currently empty.
+pub fn desired_offhand_swap_slot(slots: &[ItemStack]) -> Option<usize> {
+    let offhand = slots.get(PLAYER_OFFHAND)?;
+    if offhand.kind() == ItemKind::TotemOfUndying {
+        return None;
+    }
+
+    let totem_idx = (PLAYER_MAIN_START..=PLAYER_HOTBAR_END).find(|&idx| {
+        slots
+            .get(idx)
+            .is_some_and(|s| s.kind() == ItemKind::TotemOfUndying)
+    });
+    if let Some(idx) = totem_idx
+        && (offhand.is_empty() || offhand.kind() == ItemKind::Shield)
+    {
+        return Some(idx);
+    }
+
+    if offhand.is_empty() {
+        return (PLAYER_MAIN_START..=PLAYER_HOTBAR_END)
+            .find(|&idx| slots.get(idx).is_some_and(|s| s.kind() == ItemKind::Shield));
+    }
+
+    None
 }
 
 pub fn block_to_item_kind(block: BlockKind) -> Option<ItemKind> {
@@ -290,14 +332,12 @@ pub async fn sync_gear(bot: &Client) -> eyre::Result<usize> {
         }
     }
 
-    // 2. Equip Shield in offhand if offhand is empty
+    // 2. Equip TotemOfUndying (preferred) or Shield in offhand
     if let Some(slots) = handle.slots()
-        && slots[PLAYER_OFFHAND].is_empty()
-        && let Some(shield_idx) = (PLAYER_MAIN_START..=PLAYER_HOTBAR_END)
-            .find(|&idx| slots[idx].kind() == ItemKind::Shield)
+        && let Some(source_idx) = desired_offhand_swap_slot(&slots)
     {
         handle.click(SwapClick {
-            source_slot: shield_idx as u16,
+            source_slot: source_idx as u16,
             target_slot: 40,
         });
         actions += 1;
@@ -371,7 +411,9 @@ pub fn select_food(bot: &Client) -> bool {
     };
     let slots = menu.slots();
     let best = (0..9usize)
-        .filter_map(|hb| food_score(&slots[PLAYER_HOTBAR_START + hb]).map(|score| (hb as u8, score)))
+        .filter_map(|hb| {
+            food_score(&slots[PLAYER_HOTBAR_START + hb]).map(|score| (hb as u8, score))
+        })
         .max_by_key(|&(_, score)| score);
 
     if let Some((hb, _)) = best {
@@ -387,9 +429,7 @@ pub async fn select_item_in_hotbar(bot: &Client, item_kind: ItemKind) -> bool {
         return false;
     };
     let slots = menu.slots();
-    if let Some(hb) =
-        (0..9usize).find(|&hb| slots[PLAYER_HOTBAR_START + hb].kind() == item_kind)
-    {
+    if let Some(hb) = (0..9usize).find(|&hb| slots[PLAYER_HOTBAR_START + hb].kind() == item_kind) {
         bot.set_selected_hotbar_slot(hb as u8);
         return true;
     }
@@ -469,8 +509,7 @@ pub fn has_tool_category(bot: &Client, category: ToolCategory) -> bool {
         return false;
     };
     let slots = menu.slots();
-    (PLAYER_MAIN_START..=PLAYER_HOTBAR_END)
-        .any(|idx| tool_score(&slots[idx], category).is_some())
+    (PLAYER_MAIN_START..=PLAYER_HOTBAR_END).any(|idx| tool_score(&slots[idx], category).is_some())
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -529,8 +568,7 @@ pub async fn restock_from_chest(
                     .iter()
                     .enumerate()
                     .filter(|(idx, stack)| {
-                        !taken_slots.contains(idx)
-                            && item_is_correct_for_drops(block_state, stack)
+                        !taken_slots.contains(idx) && item_is_correct_for_drops(block_state, stack)
                     })
                     .max_by_key(|(_, stack)| {
                         tool_score(stack, ToolCategory::Pickaxe)
@@ -581,11 +619,9 @@ pub async fn restock_from_chest(
                 }
             }
             SupplyNeed::Shield => {
-                if let Some((idx, _)) = contents
-                    .iter()
-                    .enumerate()
-                    .find(|(idx, stack)| !taken_slots.contains(idx) && stack.kind() == ItemKind::Shield)
-                {
+                if let Some((idx, _)) = contents.iter().enumerate().find(|(idx, stack)| {
+                    !taken_slots.contains(idx) && stack.kind() == ItemKind::Shield
+                }) {
                     chest.shift_click(idx);
                     taken_slots.push(idx);
                 }
@@ -844,7 +880,13 @@ pub fn vanilla_mine_progress(
     attributes: &Attributes,
     active_effects: &ActiveEffects,
 ) -> f32 {
-    vanilla_mine_progress_raw(block, held_item, physics.on_ground(), attributes, active_effects)
+    vanilla_mine_progress_raw(
+        block,
+        held_item,
+        physics.on_ground(),
+        attributes,
+        active_effects,
+    )
 }
 
 pub fn vanilla_mine_progress_raw(
@@ -961,7 +1003,10 @@ pub fn best_hotbar_tool_slot(menu: &Menu, block: BlockState, current_slot: u8) -
         .map_or(current_slot, |hb| hb as u8)
 }
 
-pub async fn select_best_tool_for_block(bot: &Client, block: BlockState) -> Result<(), &'static str> {
+pub async fn select_best_tool_for_block(
+    bot: &Client,
+    block: BlockState,
+) -> Result<(), &'static str> {
     ensure_correct_tool_in_hotbar(bot, block).await?;
     if let Ok(menu) = bot.menu()
         && let Ok(current) = bot.selected_hotbar_slot()
@@ -993,8 +1038,7 @@ pub fn has_correct_tool_anywhere(bot: &Client, block: BlockState) -> bool {
         return false;
     };
     let slots = menu.slots();
-    (PLAYER_MAIN_START..=PLAYER_HOTBAR_END)
-        .any(|idx| item_is_correct_for_drops(block, &slots[idx]))
+    (PLAYER_MAIN_START..=PLAYER_HOTBAR_END).any(|idx| item_is_correct_for_drops(block, &slots[idx]))
 }
 
 pub async fn ensure_correct_tool_in_hotbar(
@@ -1058,8 +1102,7 @@ mod tests {
                 > armor_score(&iron, ArmorSlot::Chestplate)
         );
         assert!(
-            armor_score(&iron, ArmorSlot::Chestplate)
-                > armor_score(&copper, ArmorSlot::Chestplate)
+            armor_score(&iron, ArmorSlot::Chestplate) > armor_score(&copper, ArmorSlot::Chestplate)
         );
         assert!(
             armor_score(&copper, ArmorSlot::Chestplate)
@@ -1139,28 +1182,28 @@ mod tests {
         let wood_axe = ItemStack::new(ItemKind::WoodenAxe, 1);
 
         let p_cobble =
-            vanilla_mine_progress_raw(&*cobble.to_trait(), &wood_pick, true, &attrs, &effects);
+            vanilla_mine_progress_raw(cobble.to_trait(), &wood_pick, true, &attrs, &effects);
         assert!(
             (p_cobble - (1.0 / 30.0)).abs() < 1e-5,
             "expected ~1/30 per tick for cobble+wood_pick, got {p_cobble}"
         );
 
         let p_stone =
-            vanilla_mine_progress_raw(&*stone.to_trait(), &stone_pick, true, &attrs, &effects);
+            vanilla_mine_progress_raw(stone.to_trait(), &stone_pick, true, &attrs, &effects);
         assert!(
             (p_stone - ((4.0 / 1.5) / 30.0)).abs() < 1e-5,
             "expected ~0.0889 per tick for stone+stone_pick, got {p_stone}"
         );
 
         let p_log_axe =
-            vanilla_mine_progress_raw(&*oak_log.to_trait(), &wood_axe, true, &attrs, &effects);
+            vanilla_mine_progress_raw(oak_log.to_trait(), &wood_axe, true, &attrs, &effects);
         assert!(
             (p_log_axe - (1.0 / 30.0)).abs() < 1e-5,
             "expected ~1/30 per tick for oak_log+wood_axe, got {p_log_axe}"
         );
 
         let p_log_hand = vanilla_mine_progress_raw(
-            &*oak_log.to_trait(),
+            oak_log.to_trait(),
             &ItemStack::Empty,
             true,
             &attrs,
@@ -1170,5 +1213,50 @@ mod tests {
             (p_log_hand - (1.0 / 60.0)).abs() < 1e-5,
             "expected ~1/60 per tick for oak_log+hand, got {p_log_hand}"
         );
+    }
+
+    #[test]
+    fn totem_is_kept_and_prioritized_over_shield_in_offhand() {
+        let totem = ItemStack::new(ItemKind::TotemOfUndying, 1);
+        let shield = ItemStack::new(ItemKind::Shield, 1);
+        assert!(is_keep_item(&totem));
+        assert!(is_keep_item(&shield));
+
+        // 1. Empty offhand with only shield -> equips shield
+        let mut menu = Menu::Player(azalea::inventory::Player::default());
+        *menu.slot_mut(PLAYER_MAIN_START).unwrap() = shield.clone();
+        assert_eq!(
+            desired_offhand_swap_slot(&menu.slots()),
+            Some(PLAYER_MAIN_START)
+        );
+        assert!(!slots_have_totem(&menu.slots()));
+
+        // 2. Empty offhand with both shield and totem -> equips totem
+        *menu.slot_mut(PLAYER_HOTBAR_START).unwrap() = totem.clone();
+        assert_eq!(
+            desired_offhand_swap_slot(&menu.slots()),
+            Some(PLAYER_HOTBAR_START)
+        );
+        assert!(slots_have_totem(&menu.slots()));
+
+        // 3. Shield in offhand and totem obtained in inventory -> swaps out shield for totem
+        *menu.slot_mut(PLAYER_OFFHAND).unwrap() = shield.clone();
+        *menu.slot_mut(PLAYER_MAIN_START).unwrap() = ItemStack::Empty;
+        assert_eq!(
+            desired_offhand_swap_slot(&menu.slots()),
+            Some(PLAYER_HOTBAR_START)
+        );
+
+        // 4. Totem already in offhand -> no swap even if shield is in inventory
+        *menu.slot_mut(PLAYER_OFFHAND).unwrap() = totem.clone();
+        *menu.slot_mut(PLAYER_HOTBAR_START).unwrap() = shield;
+        assert_eq!(desired_offhand_swap_slot(&menu.slots()), None);
+        assert!(slots_have_totem(&menu.slots()));
+
+        // 5. Shield in offhand with no totem -> no swap
+        *menu.slot_mut(PLAYER_OFFHAND).unwrap() = ItemStack::new(ItemKind::Shield, 1);
+        *menu.slot_mut(PLAYER_HOTBAR_START).unwrap() = ItemStack::Empty;
+        assert_eq!(desired_offhand_swap_slot(&menu.slots()), None);
+        assert!(!slots_have_totem(&menu.slots()));
     }
 }

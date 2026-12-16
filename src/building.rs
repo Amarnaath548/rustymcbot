@@ -91,13 +91,19 @@ pub fn generate_placements(
                             // 1x2 doorway
                             continue;
                         }
-                        raw.push((BlockPos::new(center.x + dx, center.y + dy, center.z + dz), *block));
+                        raw.push((
+                            BlockPos::new(center.x + dx, center.y + dy, center.z + dz),
+                            *block,
+                        ));
                     }
                 }
             }
             for dx in -2..=2 {
                 for dz in -2..=2 {
-                    raw.push((BlockPos::new(center.x + dx, center.y + 3, center.z + dz), *block));
+                    raw.push((
+                        BlockPos::new(center.x + dx, center.y + 3, center.z + dz),
+                        *block,
+                    ));
                 }
             }
         }
@@ -111,15 +117,17 @@ pub fn generate_placements(
 
     let mut out = Vec::with_capacity(raw.len());
     for (pos, block) in raw {
-        let item = equipment::block_to_item_kind(block).ok_or_else(|| {
-            eyre::eyre!("No matching inventory ItemKind for block {block:?}")
-        })?;
+        let item = equipment::block_to_item_kind(block)
+            .ok_or_else(|| eyre::eyre!("No matching inventory ItemKind for block {block:?}"))?;
         out.push((pos, block, item));
     }
     Ok(out)
 }
 
-pub fn load_blueprint_file(path: &Path, anchor: BlockPos) -> eyre::Result<Vec<(BlockPos, BlockKind)>> {
+pub fn load_blueprint_file(
+    path: &Path,
+    anchor: BlockPos,
+) -> eyre::Result<Vec<(BlockPos, BlockKind)>> {
     let text = std::fs::read_to_string(path)?;
     let entries: Vec<BlueprintEntry> = serde_json::from_str(&text)?;
     if entries.len() > MAX_BLUEPRINT_BLOCKS {
@@ -173,7 +181,7 @@ pub async fn place_block_at(
     block_kind: BlockKind,
     item_kind: ItemKind,
 ) -> bool {
-    if state.is_cancelled(expected_gen) {
+    if state.is_paused_or_cancelled(expected_gen) {
         return false;
     }
 
@@ -187,6 +195,10 @@ pub async fn place_block_at(
         if !is_replaceable(existing_kind) {
             return false;
         }
+    }
+
+    if !movement::is_target_safe(bot, target) {
+        return false;
     }
 
     let Some((support_pos, face_vec)) = find_support_face(bot, target) else {
@@ -220,6 +232,9 @@ pub async fn place_block_at(
     }
 
     if !equipment::select_item_in_hotbar(bot, item_kind).await {
+        return false;
+    }
+    if state.is_paused_or_cancelled(expected_gen) {
         return false;
     }
 
@@ -261,5 +276,41 @@ mod tests {
         .unwrap();
         assert!(!shelter.is_empty());
         assert!(shelter.windows(2).all(|w| w[0].0.y <= w[1].0.y));
+    }
+
+    #[test]
+    fn shelter_placements_on_flat_ground_pass_target_safety() {
+        let shelter = generate_placements(
+            &BuildSpec::Shelter {
+                block: BlockKind::Cobblestone,
+            },
+            BlockPos::new(0, 64, 0),
+        )
+        .unwrap();
+        let flat_lookup = |p: BlockPos| {
+            if p.y <= 63 {
+                Some(BlockKind::GrassBlock)
+            } else {
+                Some(BlockKind::Air)
+            }
+        };
+        assert!(
+            shelter
+                .iter()
+                .all(|&(pos, _, _)| movement::is_target_safe_at(flat_lookup, pos))
+        );
+
+        // Placement over a 4-block pit or next to lava is rejected by target safety
+        let lava_lookup = |p: BlockPos| {
+            if p == BlockPos::new(2, 64, 0) {
+                Some(BlockKind::Lava)
+            } else {
+                flat_lookup(p)
+            }
+        };
+        assert!(!movement::is_target_safe_at(
+            lava_lookup,
+            BlockPos::new(1, 64, 0)
+        ));
     }
 }

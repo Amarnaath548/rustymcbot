@@ -19,8 +19,9 @@ use tracing::{info, warn};
 
 use crate::{
     building, combat,
+    commands::BotCommand,
     equipment::{self, SupplyNeed, ToolCategory},
-    mining, movement, perception,
+    mining, movement, perception, pickup,
     state::{BotMode, BuildTask, State, WorkJob},
 };
 
@@ -65,6 +66,7 @@ pub async fn run_bot_brain(bot: Client, state: State) {
         let (
             expected_gen,
             mode,
+            paused,
             self_defense,
             auto_equip,
             auto_sleep,
@@ -79,6 +81,7 @@ pub async fn run_bot_brain(bot: Client, state: State) {
             supply_chest,
         ) = {
             let mut rt = state.0.lock();
+            rt.tick_counter = tick_counter;
             if let Some(t) = &mut rt.world_time_ticks {
                 *t = t.wrapping_add(1);
             }
@@ -86,12 +89,14 @@ pub async fn run_bot_brain(bot: Client, state: State) {
             let fea = std::mem::take(&mut rt.force_eat_requested);
             let sreq = std::mem::take(&mut rt.sleep_requested);
             let can_sleep = can_sleep_now(rt.world_time_ticks, rt.is_raining, rt.is_thundering);
-            let do_restock = rt.config.stations.auto_restock
+            let do_restock = !rt.paused
+                && rt.config.stations.auto_restock
                 && rt.supply_chest.is_some()
                 && rt.restocked_for_gen != Some(rt.cancel_generation);
             (
                 rt.cancel_generation,
                 rt.mode.clone(),
+                rt.paused,
                 rt.self_defense,
                 rt.auto_equip,
                 rt.auto_sleep,
@@ -113,17 +118,22 @@ pub async fn run_bot_brain(bot: Client, state: State) {
         }
 
         // 2. Equip requested or periodic sync
-        if force_equip || (auto_equip && tick_counter % 60 == 1) {
+        if force_equip || (!paused && auto_equip && tick_counter % 60 == 1) {
             let _ = equipment::sync_gear(&bot).await;
         }
 
+        if paused {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+            continue;
+        }
+
         // 3. Self-defense interrupt (except when already in Hunt/Guard which run combat directly)
-        if self_defense && !matches!(mode, BotMode::Hunt | BotMode::Guard { .. }) {
-            if let Ok(pos) = bot.position()
-                && combat::engage_hostiles_once(&bot, &state, expected_gen, pos, aggro_range).await
-            {
-                continue;
-            }
+        if self_defense
+            && !matches!(mode, BotMode::Hunt | BotMode::Guard { .. })
+            && let Ok(pos) = bot.position()
+            && combat::engage_hostiles_once(&bot, &state, expected_gen, pos, aggro_range).await
+        {
+            continue;
         }
 
         // 4. Sleep in designated bed when requested or at night / thunderstorm
@@ -157,7 +167,7 @@ pub async fn run_bot_brain(bot: Client, state: State) {
                 {
                     Ok(moved) if moved > 0 => {
                         info!("Restocked {moved} stack(s) from supply chest {supply_pos:?}.");
-                        bot.chat(&format!("Took {moved} needed item(s) from supply chest."));
+                        bot.chat(format!("Took {moved} needed item(s) from supply chest."));
                     }
                     Ok(_) => {}
                     Err(err) => warn!("Supply restock failed: {err:?}"),
@@ -175,50 +185,151 @@ pub async fn run_bot_brain(bot: Client, state: State) {
                     movement::follow_step(&bot, &state, &owner, &mut last_follow_goal);
                 }
             }
+            BotMode::Goto { target } => {
+                last_follow_goal = None;
+                let reached = movement::goto_goal_cancellable(
+                    &bot,
+                    &state,
+                    expected_gen,
+                    RadiusGoal::new(target.center(), 2.0),
+                )
+                .await;
+                let next_cmd = {
+                    let mut rt = state.0.lock();
+                    if rt.cancel_generation == expected_gen && !rt.paused {
+                        rt.mode = BotMode::Idle;
+                        if reached {
+                            rt.active_status = "arrived".to_owned();
+                            bot.chat(format!(
+                                "Arrived at ({}, {}, {}).",
+                                target.x, target.y, target.z
+                            ));
+                        } else {
+                            rt.active_status = "goto failed".to_owned();
+                            bot.chat(format!(
+                                "Could not reach ({}, {}, {}).",
+                                target.x, target.y, target.z
+                            ));
+                        }
+                        if rt.suppress_queue_after_finish {
+                            rt.suppress_queue_after_finish = false;
+                            None
+                        } else {
+                            rt.pop_queued_command()
+                        }
+                    } else {
+                        None
+                    }
+                };
+                if let Some(cmd) = next_cmd {
+                    crate::apply_command(&bot, &state, None, cmd, true);
+                }
+            }
             BotMode::Mine(mut task) => {
                 last_follow_goal = None;
+                let exact_was_solid =
+                    task.exact_pos.and_then(|pos| {
+                        bot.world().ok()?.read().get_block_state(pos).map(|bs| {
+                            !mining::is_fluid_or_unbreakable(bs.to_trait().as_block_kind())
+                        })
+                    });
+                let before_remaining = task.remaining;
+                let before_skipped = task.skipped_positions.len();
+
                 let keep_going = mining::mine_step(&bot, &state, expected_gen, &mut task).await;
-                let mut rt = state.0.lock();
-                if rt.cancel_generation == expected_gen {
-                    if keep_going {
-                        rt.mode = BotMode::Mine(task);
+                let next_cmd = {
+                    let mut rt = state.0.lock();
+                    if rt.cancel_generation == expected_gen && !rt.paused {
+                        let mined_one = if let Some(pos) = task.exact_pos {
+                            exact_was_solid.unwrap_or(false)
+                                && bot
+                                    .world()
+                                    .ok()
+                                    .and_then(|w| w.read().get_block_state(pos))
+                                    .is_some_and(|bs| {
+                                        mining::is_fluid_or_unbreakable(
+                                            bs.to_trait().as_block_kind(),
+                                        )
+                                    })
+                        } else if let Some(before) = before_remaining {
+                            task.remaining == Some(before.saturating_sub(1))
+                        } else {
+                            keep_going && task.skipped_positions.len() == before_skipped
+                        };
+                        if mined_one {
+                            rt.job_blocks_mined += 1;
+                        }
+                        if keep_going {
+                            rt.mode = BotMode::Mine(task);
+                            None
+                        } else {
+                            finish_or_dropoff(&bot, &mut rt, "Mining finished")
+                        }
                     } else {
-                        finish_or_dropoff(&bot, &mut rt, "Mining finished");
+                        None
                     }
+                };
+                if let Some(cmd) = next_cmd {
+                    crate::apply_command(&bot, &state, None, cmd, true);
                 }
             }
             BotMode::Build(mut task) => {
                 last_follow_goal = None;
                 if task.index >= task.placements.len() {
-                    let mut rt = state.0.lock();
-                    if rt.cancel_generation == expected_gen {
-                        finish_or_dropoff(&bot, &mut rt, &build_done_message(&task));
+                    let next_cmd = {
+                        let mut rt = state.0.lock();
+                        if rt.cancel_generation == expected_gen && !rt.paused {
+                            let msg = build_done_message(&task);
+                            finish_or_dropoff(&bot, &mut rt, &msg)
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(cmd) = next_cmd {
+                        crate::apply_command(&bot, &state, None, cmd, true);
                     }
                     continue;
                 }
                 let (pos, block, item) = task.placements[task.index];
                 let mut placed =
                     building::place_block_at(&bot, &state, expected_gen, pos, block, item).await;
-                if !placed && !state.is_cancelled(expected_gen) {
+                if !placed && !state.is_paused_or_cancelled(expected_gen) {
                     // One retry: the block update from the first attempt may have been in flight.
-                    placed =
-                        building::place_block_at(&bot, &state, expected_gen, pos, block, item)
-                            .await;
+                    placed = building::place_block_at(&bot, &state, expected_gen, pos, block, item)
+                        .await;
                 }
-                if !placed && !state.is_cancelled(expected_gen) {
+                if state.is_paused_or_cancelled(expected_gen) {
+                    continue;
+                }
+                if !placed {
                     warn!("Could not place {block:?} at {pos:?}; skipping.");
                     task.failed += 1;
                 }
                 task.index += 1;
 
-                let mut rt = state.0.lock();
-                if rt.cancel_generation == expected_gen {
-                    if task.index >= task.placements.len() {
-                        finish_or_dropoff(&bot, &mut rt, &build_done_message(&task));
+                let next_cmd = {
+                    let mut rt = state.0.lock();
+                    if rt.cancel_generation == expected_gen && !rt.paused {
+                        if placed {
+                            rt.job_blocks_placed += 1;
+                        } else {
+                            rt.job_blocks_failed += 1;
+                        }
+                        if task.index >= task.placements.len() {
+                            let msg = build_done_message(&task);
+                            finish_or_dropoff(&bot, &mut rt, &msg)
+                        } else {
+                            rt.active_status =
+                                format!("build({}/{})", task.index, task.placements.len());
+                            rt.mode = BotMode::Build(task);
+                            None
+                        }
                     } else {
-                        rt.active_status = format!("build({}/{})", task.index, task.placements.len());
-                        rt.mode = BotMode::Build(task);
+                        None
                     }
+                };
+                if let Some(cmd) = next_cmd {
+                    crate::apply_command(&bot, &state, None, cmd, true);
                 }
             }
             BotMode::Work(job) => {
@@ -238,15 +349,40 @@ pub async fn run_bot_brain(bot: Client, state: State) {
                     }
                 };
                 if !keep_going {
-                    let mut rt = state.0.lock();
-                    if rt.cancel_generation == expected_gen {
-                        if is_deposit {
-                            rt.mode = BotMode::Idle;
-                            rt.active_status = "deposit complete".to_owned();
-                            bot.chat("Deposited items into drop-off chest.");
+                    let next_cmd = {
+                        let mut rt = state.0.lock();
+                        if rt.cancel_generation == expected_gen && !rt.paused {
+                            if is_deposit {
+                                rt.mode = BotMode::Idle;
+                                rt.active_status = "deposit complete".to_owned();
+                                let summary = format_job_summary(
+                                    rt.job_blocks_mined,
+                                    rt.job_blocks_placed,
+                                    rt.job_blocks_failed,
+                                    rt.job_items_deposited,
+                                );
+                                let msg = match summary {
+                                    Some(s) => {
+                                        format!("Deposited items into drop-off chest ({s}).")
+                                    }
+                                    None => "Deposited items into drop-off chest.".to_owned(),
+                                };
+                                bot.chat(&msg);
+                                if rt.suppress_queue_after_finish {
+                                    rt.suppress_queue_after_finish = false;
+                                    None
+                                } else {
+                                    rt.pop_queued_command()
+                                }
+                            } else {
+                                finish_or_dropoff(&bot, &mut rt, "Work finished")
+                            }
                         } else {
-                            finish_or_dropoff(&bot, &mut rt, "Work finished");
+                            None
                         }
+                    };
+                    if let Some(cmd) = next_cmd {
+                        crate::apply_command(&bot, &state, None, cmd, true);
                     }
                 }
             }
@@ -263,18 +399,47 @@ pub async fn run_bot_brain(bot: Client, state: State) {
 
                 if let Some(origin) = guard_origin {
                     let fighting =
-                        combat::engage_hostiles_once(&bot, &state, expected_gen, origin, radius).await;
-                    if !fighting && let Ok(pos) = bot.position() {
-                        if pos.distance_to(origin) > 3.5 {
-                            bot.start_goto(RadiusGoal::new(origin, 2.5));
-                        }
+                        combat::engage_hostiles_once(&bot, &state, expected_gen, origin, radius)
+                            .await;
+                    if !fighting
+                        && let Ok(pos) = bot.position()
+                        && pos.distance_to(origin) > 3.5
+                    {
+                        bot.start_goto(RadiusGoal::new(origin, 2.5));
                     }
                 }
             }
             BotMode::Hunt => {
                 last_follow_goal = None;
                 if let Ok(pos) = bot.position() {
-                    let _ = combat::engage_hostiles_once(&bot, &state, expected_gen, pos, 32.0).await;
+                    let _ =
+                        combat::engage_hostiles_once(&bot, &state, expected_gen, pos, 32.0).await;
+                }
+            }
+            BotMode::Pickup { radius } => {
+                last_follow_goal = None;
+                let collected = match bot.position() {
+                    Ok(origin) => {
+                        pickup::collect_nearby_drops(&bot, &state, expected_gen, origin, radius)
+                            .await
+                    }
+                    Err(_) => 0,
+                };
+                let next_cmd = {
+                    let mut rt = state.0.lock();
+                    if rt.cancel_generation == expected_gen && !rt.paused {
+                        let reason = if collected == 0 {
+                            "No reachable item drops nearby".to_owned()
+                        } else {
+                            format!("Collected {collected} item drop(s)")
+                        };
+                        finish_or_dropoff(&bot, &mut rt, &reason)
+                    } else {
+                        None
+                    }
+                };
+                if let Some(cmd) = next_cmd {
+                    crate::apply_command(&bot, &state, None, cmd, true);
                 }
             }
         }
@@ -336,6 +501,9 @@ async fn woodcut_step(bot: &Client, state: &State, expected_gen: u64, replant: b
         .into_iter()
         .find(|&pos| mining::is_safe_to_mine(bot, pos))
     else {
+        if state.0.lock().job_blocks_mined > 0 {
+            pickup::maybe_auto_pickup_after_break(bot, state, expected_gen, bot_vec, true).await;
+        }
         return false;
     };
 
@@ -347,7 +515,10 @@ async fn woodcut_step(bot: &Client, state: &State, expected_gen: u64, replant: b
             .is_some_and(|s| {
                 matches!(
                     s.to_trait().as_block_kind(),
-                    BlockKind::Dirt | BlockKind::GrassBlock | BlockKind::Podzol | BlockKind::RootedDirt
+                    BlockKind::Dirt
+                        | BlockKind::GrassBlock
+                        | BlockKind::Podzol
+                        | BlockKind::RootedDirt
                 )
             })
     } else {
@@ -355,7 +526,9 @@ async fn woodcut_step(bot: &Client, state: &State, expected_gen: u64, replant: b
     };
 
     match mining::mine_block_at(bot, state, expected_gen, target).await {
-        mining::MineOutcome::Mined => {}
+        mining::MineOutcome::Mined => {
+            state.0.lock().job_blocks_mined += 1;
+        }
         outcome => return note_work_failure(state, expected_gen, target, outcome),
     }
 
@@ -376,6 +549,8 @@ async fn woodcut_step(bot: &Client, state: &State, expected_gen: u64, replant: b
             }
         }
     }
+
+    pickup::maybe_auto_pickup_after_break(bot, state, expected_gen, target.center(), false).await;
 
     true
 }
@@ -425,11 +600,21 @@ async fn quarry_step(
     }
 
     let Some(target) = next_block else {
+        if state.0.lock().job_blocks_mined > 0
+            && let Ok(bot_vec) = bot.position()
+        {
+            pickup::maybe_auto_pickup_after_break(bot, state, expected_gen, bot_vec, true).await;
+        }
         return false;
     };
 
     match mining::mine_block_at(bot, state, expected_gen, target).await {
-        mining::MineOutcome::Mined => true,
+        mining::MineOutcome::Mined => {
+            state.0.lock().job_blocks_mined += 1;
+            pickup::maybe_auto_pickup_after_break(bot, state, expected_gen, target.center(), false)
+                .await;
+            true
+        }
         outcome => note_work_failure(state, expected_gen, target, outcome),
     }
 }
@@ -484,11 +669,16 @@ async fn farm_step(bot: &Client, state: &State, expected_gen: u64) -> bool {
     };
 
     let Some((pos, replant_item)) = mature_crop else {
+        if state.0.lock().job_blocks_mined > 0 {
+            pickup::maybe_auto_pickup_after_break(bot, state, expected_gen, bot_vec, true).await;
+        }
         return false;
     };
 
     match mining::mine_block_at(bot, state, expected_gen, pos).await {
-        mining::MineOutcome::Mined => {}
+        mining::MineOutcome::Mined => {
+            state.0.lock().job_blocks_mined += 1;
+        }
         outcome => return note_work_failure(state, expected_gen, pos, outcome),
     }
 
@@ -500,7 +690,23 @@ async fn farm_step(bot: &Client, state: &State, expected_gen: u64) -> bool {
         let _ = ticks.recv().await;
     }
 
+    pickup::maybe_auto_pickup_after_break(bot, state, expected_gen, pos.center(), false).await;
+
     true
+}
+
+fn count_depositable_items(bot: &Client) -> usize {
+    let Ok(menu) = bot.menu() else {
+        return 0;
+    };
+    let slots = menu.slots();
+    (equipment::PLAYER_MAIN_START..=equipment::PLAYER_HOTBAR_END)
+        .filter_map(|idx| {
+            let stack = slots.get(idx)?;
+            (stack.is_present() && !equipment::is_keep_item(stack))
+                .then_some(stack.count().max(0) as usize)
+        })
+        .sum()
 }
 
 pub async fn deposit_to_home_chest(
@@ -523,20 +729,77 @@ pub async fn deposit_to_home_chest(
         return Ok(false);
     };
 
-    equipment::deposit_to_chest(bot, chest_pos, state, expected_gen).await
+    let before = count_depositable_items(bot);
+    let res = equipment::deposit_to_chest(bot, chest_pos, state, expected_gen).await;
+    if matches!(res, Ok(true)) {
+        let after = count_depositable_items(bot);
+        let deposited = before.saturating_sub(after);
+        state.0.lock().job_items_deposited += deposited;
+    }
+    res
 }
 
-fn finish_or_dropoff(bot: &Client, rt: &mut crate::state::BotRuntime, reason: &str) {
+pub fn format_job_summary(
+    mined: usize,
+    placed: usize,
+    failed: usize,
+    deposited: usize,
+) -> Option<String> {
+    let mut parts = Vec::new();
+    if mined > 0 {
+        parts.push(format!("mined {mined}"));
+    }
+    if placed > 0 {
+        parts.push(format!("placed {placed}"));
+    }
+    if failed > 0 {
+        parts.push(format!("failed {failed}"));
+    }
+    if deposited > 0 {
+        parts.push(format!("deposited {deposited}"));
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(", "))
+    }
+}
+
+fn finish_or_dropoff(
+    bot: &Client,
+    rt: &mut crate::state::BotRuntime,
+    reason: &str,
+) -> Option<BotCommand> {
+    let summary = format_job_summary(
+        rt.job_blocks_mined,
+        rt.job_blocks_placed,
+        rt.job_blocks_failed,
+        rt.job_items_deposited,
+    );
+    let summary_suffix = summary
+        .as_deref()
+        .map(|s| format!(" ({s})"))
+        .unwrap_or_default();
+
     if rt.config.stations.auto_dropoff
         && rt.effective_dropoff_chest().is_some()
         && equipment::has_depositable_items(bot)
     {
-        rt.set_mode(BotMode::Work(WorkJob::Deposit));
-        rt.active_status = "auto-dropoff".to_owned();
-        bot.chat(&format!("{reason}; placing items into drop-off chest."));
+        rt.transition_to_auto_dropoff(false);
+        bot.chat(format!(
+            "{reason}{summary_suffix}; placing items into drop-off chest."
+        ));
+        None
     } else {
         rt.mode = BotMode::Idle;
         rt.active_status = reason.to_ascii_lowercase();
+        bot.chat(format!("{reason}{summary_suffix}."));
+        if rt.suppress_queue_after_finish {
+            rt.suppress_queue_after_finish = false;
+            None
+        } else {
+            rt.pop_queued_command()
+        }
     }
 }
 
@@ -604,7 +867,11 @@ pub fn compute_needs_for_mode(bot: &Client, mode: &BotMode) -> Vec<SupplyNeed> {
             }
             needs.push(SupplyNeed::Shield);
         }
-        BotMode::Idle | BotMode::Follow { .. } | BotMode::Work(WorkJob::Deposit) => {}
+        BotMode::Idle
+        | BotMode::Follow { .. }
+        | BotMode::Goto { .. }
+        | BotMode::Pickup { .. }
+        | BotMode::Work(WorkJob::Deposit) => {}
     }
     needs
 }
@@ -680,5 +947,18 @@ mod tests {
         assert!(can_sleep_now(Some(13000), false, false)); // night clear
         assert!(can_sleep_now(Some(12100), true, false)); // dusk rain
         assert!(can_sleep_now(Some(6000), true, true)); // thunderstorm at noon
+    }
+
+    #[test]
+    fn job_summary_formats_nonzero_counters() {
+        assert_eq!(format_job_summary(0, 0, 0, 0), None);
+        assert_eq!(
+            format_job_summary(12, 0, 0, 24),
+            Some("mined 12, deposited 24".to_owned())
+        );
+        assert_eq!(
+            format_job_summary(0, 15, 2, 0),
+            Some("placed 15, failed 2".to_owned())
+        );
     }
 }

@@ -6,6 +6,7 @@ mod equipment;
 mod mining;
 mod movement;
 mod perception;
+mod pickup;
 mod state;
 mod work;
 
@@ -26,9 +27,17 @@ pub struct Timespec64 {
     tv_nsec: std::ffi::c_long,
 }
 
+/// MinGW-w64 UCRT shim for `nanosleep64`.
+///
+/// # Safety
+/// `req` must be a valid non-null pointer to `Timespec64` (or null, which returns `-1`),
+/// and `rem` must be either null or a valid writable pointer to `Timespec64`.
 #[cfg(all(target_os = "windows", target_env = "gnu"))]
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn nanosleep64(req: *const Timespec64, rem: *mut Timespec64) -> std::ffi::c_int {
+pub unsafe extern "C" fn nanosleep64(
+    req: *const Timespec64,
+    rem: *mut Timespec64,
+) -> std::ffi::c_int {
     if req.is_null() {
         return -1;
     }
@@ -62,11 +71,7 @@ use azalea::{
     pathfinder::{PathfinderClientExt, PathfinderSystems},
     prelude::*,
     protocol::packets::game::{ClientboundGamePacket, c_game_event::EventType},
-    registry::{
-        builtin::BlockKind,
-        data::WorldClock,
-        tags::blocks::BEDS,
-    },
+    registry::{builtin::BlockKind, data::WorldClock, tags::blocks::BEDS},
 };
 use parking_lot::Mutex;
 use tokio::io::{AsyncBufReadExt, BufReader};
@@ -74,7 +79,9 @@ use tracing::{error, info, warn};
 use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
 
 use crate::{
-    commands::{BotCommand, FightSetting, WorkSpec, parse_command},
+    commands::{
+        BotCommand, FightSetting, QueueAction, WorkSpec, format_inventory_chunks, parse_command,
+    },
     config::{AuthMode, BotConfig},
     state::{BotMode, BuildTask, MineTask, State, WorkJob},
 };
@@ -115,7 +122,11 @@ fn init_logging(config: &BotConfig) -> Option<String> {
                 chrono::Local::now().format("%Y%m%d_%H%M%S")
             );
             let full_path = dir.join(&filename);
-            if let Ok(file) = OpenOptions::new().create(true).append(true).open(&full_path) {
+            if let Ok(file) = OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&full_path)
+            {
                 log_path_str = Some(full_path.to_string_lossy().into_owned());
                 Some(SharedLogFile(Arc::new(Mutex::new(file))))
             } else {
@@ -269,7 +280,7 @@ fn fix_azalea_mine_progress(
         }
         let trait_block = block_state.to_trait();
         let azalea_prog = get_mine_progress(
-            &*trait_block,
+            trait_block,
             mine_item,
             fluid_on_eyes,
             physics,
@@ -277,7 +288,7 @@ fn fix_azalea_mine_progress(
             active_effects,
         );
         let vanilla_prog = equipment::vanilla_mine_progress(
-            &*trait_block,
+            trait_block,
             mine_item,
             fluid_on_eyes,
             physics,
@@ -426,7 +437,9 @@ async fn handle_event(bot: Client, event: Event, state: State) -> eyre::Result<(
             warn!("Bot died; clearing active task.");
             bot.stop_pathfinding();
             mining::stop_mining(&bot);
-            state.0.lock().stop();
+            let mut rt = state.0.lock();
+            rt.clear_command_queue();
+            rt.stop();
         }
         Event::Disconnect(reason) => {
             warn!("Disconnected: {reason:?}");
@@ -455,13 +468,16 @@ fn reset_session(state: &State) {
     }
     rt.worker_started = false;
     rt.combat_walking = false;
+    rt.clear_command_queue();
     rt.stop();
 }
 
 async fn run_stdin_loop(state: State) {
     let stdin = tokio::io::stdin();
     let mut lines = BufReader::new(stdin).lines();
-    info!("Console ready. Type 'help' or commands like 'follow Player', 'mine oak_log 8', 'equip'.");
+    info!(
+        "Console ready. Type 'help' or commands like 'follow Player', 'mine oak_log 8', 'equip'."
+    );
     while let Ok(Some(line)) = lines.next_line().await {
         let Some(bot) = active_console_bot().lock().clone() else {
             println!("[cmd] Bot is not currently connected.");
@@ -484,7 +500,7 @@ fn reply(bot: &Client, in_chat: bool, msg: &str) {
     }
 }
 
-fn apply_command(
+pub(crate) fn apply_command(
     bot: &Client,
     state: &State,
     sender: Option<&str>,
@@ -500,7 +516,9 @@ fn apply_command(
                 Some(name) => {
                     bot.stop_pathfinding();
                     mining::stop_mining(bot);
-                    state.0.lock().set_mode(BotMode::Follow { owner: name.clone() });
+                    state.0.lock().set_mode(BotMode::Follow {
+                        owner: name.clone(),
+                    });
                     reply(bot, in_chat, &format!("Following {name}."));
                 }
                 None => reply(bot, in_chat, "No target player specified."),
@@ -537,8 +555,11 @@ fn apply_command(
                     rt.mode,
                     BotMode::Mine(_)
                         | BotMode::Build(_)
-                        | BotMode::Work(WorkJob::Woodcut { .. } | WorkJob::Quarry { .. } | WorkJob::Farm)
+                        | BotMode::Work(
+                            WorkJob::Woodcut { .. } | WorkJob::Quarry { .. } | WorkJob::Farm
+                        )
                         | BotMode::Hunt
+                        | BotMode::Pickup { .. }
                 );
                 active_task
                     && rt.config.stations.auto_dropoff
@@ -546,7 +567,7 @@ fn apply_command(
                     && equipment::has_depositable_items(bot)
             };
             if should_auto_dropoff {
-                state.0.lock().set_mode(BotMode::Work(WorkJob::Deposit));
+                state.0.lock().transition_to_auto_dropoff(true);
                 reply(
                     bot,
                     in_chat,
@@ -555,6 +576,72 @@ fn apply_command(
             } else {
                 state.0.lock().stop();
                 reply(bot, in_chat, "Stopped.");
+            }
+        }
+        BotCommand::Goto { pos } => {
+            bot.stop_pathfinding();
+            mining::stop_mining(bot);
+            state.0.lock().set_mode(BotMode::Goto { target: pos });
+            reply(
+                bot,
+                in_chat,
+                &format!("Navigating to ({}, {}, {}).", pos.x, pos.y, pos.z),
+            );
+        }
+        BotCommand::Home => {
+            let home = state.0.lock().effective_dropoff_chest();
+            match home {
+                Some(pos) => {
+                    bot.stop_pathfinding();
+                    mining::stop_mining(bot);
+                    state.0.lock().set_mode(BotMode::Goto { target: pos });
+                    reply(
+                        bot,
+                        in_chat,
+                        &format!("Returning home to ({}, {}, {}).", pos.x, pos.y, pos.z),
+                    );
+                }
+                None => reply(
+                    bot,
+                    in_chat,
+                    "No drop-off / home chest set. Use !sethome or !setdropoff near a chest.",
+                ),
+            }
+        }
+        BotCommand::Pause => {
+            let (was_idle, changed, mode_label) = {
+                let mut rt = state.0.lock();
+                if matches!(rt.mode, BotMode::Idle) {
+                    (true, false, String::new())
+                } else {
+                    let label = rt.mode.label();
+                    (false, rt.pause(), label)
+                }
+            };
+            if was_idle {
+                reply(bot, in_chat, "No active task to pause.");
+            } else if changed {
+                bot.stop_pathfinding();
+                mining::stop_mining(bot);
+                reply(
+                    bot,
+                    in_chat,
+                    &format!("Paused ({mode_label}). Use !resume to continue."),
+                );
+            } else {
+                reply(bot, in_chat, "Already paused.");
+            }
+        }
+        BotCommand::Resume => {
+            let (changed, mode_label) = {
+                let mut rt = state.0.lock();
+                let label = rt.mode.label();
+                (rt.resume(), label)
+            };
+            if changed {
+                reply(bot, in_chat, &format!("Resumed ({mode_label})."));
+            } else {
+                reply(bot, in_chat, "Nothing is paused.");
             }
         }
         BotCommand::Mine { block, count } => {
@@ -605,7 +692,10 @@ fn apply_command(
             mining::stop_mining(bot);
             match spec {
                 WorkSpec::Woodcut { replant } => {
-                    state.0.lock().set_mode(BotMode::Work(WorkJob::Woodcut { replant }));
+                    state
+                        .0
+                        .lock()
+                        .set_mode(BotMode::Work(WorkJob::Woodcut { replant }));
                     reply(bot, in_chat, "Starting woodcutting job.");
                 }
                 WorkSpec::QuarryRadius { radius, depth } => {
@@ -651,7 +741,11 @@ fn apply_command(
         }
         BotCommand::Equip => {
             state.0.lock().force_equip_requested = true;
-            reply(bot, in_chat, "Equipping best armor, shield, weapon, and tools.");
+            reply(
+                bot,
+                in_chat,
+                "Equipping best armor, shield, weapon, and tools.",
+            );
         }
         BotCommand::Eat => {
             state.0.lock().force_eat_requested = true;
@@ -691,7 +785,11 @@ fn apply_command(
                 }
             }
             match chest {
-                Some(p) => reply(bot, in_chat, &format!("Drop-off / home chest saved at {p:?}.")),
+                Some(p) => reply(
+                    bot,
+                    in_chat,
+                    &format!("Drop-off / home chest saved at {p:?}."),
+                ),
                 None => reply(bot, in_chat, "No chest found nearby."),
             }
         }
@@ -707,7 +805,11 @@ fn apply_command(
             }
             match bed {
                 Some(p) => reply(bot, in_chat, &format!("Designated bed saved at {p:?}.")),
-                None => reply(bot, in_chat, "No bed found nearby. Stand near a bed or pass x y z."),
+                None => reply(
+                    bot,
+                    in_chat,
+                    "No bed found nearby. Stand near a bed or pass x y z.",
+                ),
             }
         }
         BotCommand::Sleep => {
@@ -747,7 +849,11 @@ fn apply_command(
             }
             match chest {
                 Some(p) => reply(bot, in_chat, &format!("Supply chest saved at {p:?}.")),
-                None => reply(bot, in_chat, "No chest found nearby. Stand near it or pass x y z."),
+                None => reply(
+                    bot,
+                    in_chat,
+                    "No chest found nearby. Stand near it or pass x y z.",
+                ),
             }
         }
         BotCommand::SetDropoff { pos } => {
@@ -763,13 +869,21 @@ fn apply_command(
             }
             match chest {
                 Some(p) => reply(bot, in_chat, &format!("Drop-off chest saved at {p:?}.")),
-                None => reply(bot, in_chat, "No chest found nearby. Stand near it or pass x y z."),
+                None => reply(
+                    bot,
+                    in_chat,
+                    "No chest found nearby. Stand near it or pass x y z.",
+                ),
             }
         }
         BotCommand::Restock => {
             let supply_pos = state.0.lock().supply_chest;
             let Some(chest_pos) = supply_pos else {
-                reply(bot, in_chat, "No supply chest set. Use !setsupply near a chest.");
+                reply(
+                    bot,
+                    in_chat,
+                    "No supply chest set. Use !setsupply near a chest.",
+                );
                 return;
             };
             let restock_bot = bot.clone();
@@ -793,7 +907,9 @@ fn apply_command(
                 )
                 .await
                 {
-                    Ok(n) => restock_bot.chat(&format!("Restocked {n} item stack(s) from supply chest.")),
+                    Ok(n) => {
+                        restock_bot.chat(format!("Restocked {n} item stack(s) from supply chest."))
+                    }
                     Err(e) => warn!("Restock failed: {e:?}"),
                 }
             });
@@ -805,6 +921,111 @@ fn apply_command(
             state.0.lock().set_mode(BotMode::Work(WorkJob::Deposit));
             reply(bot, in_chat, "Depositing items into drop-off chest.");
         }
+        BotCommand::Queue(action) => match action {
+            QueueAction::Add(sub) => {
+                let res = state.0.lock().enqueue_command((*sub).clone());
+                match res {
+                    Ok(len) => reply(
+                        bot,
+                        in_chat,
+                        &format!(
+                            "Queued ({len}/{}): {}",
+                            state::MAX_COMMAND_QUEUE_LEN,
+                            sub.summary()
+                        ),
+                    ),
+                    Err(err) => reply(bot, in_chat, &err),
+                }
+            }
+            QueueAction::List => {
+                let entries: Vec<String> = {
+                    let rt = state.0.lock();
+                    rt.command_queue
+                        .iter()
+                        .enumerate()
+                        .map(|(i, c)| format!("{}. {}", i + 1, c.summary()))
+                        .collect()
+                };
+                if entries.is_empty() {
+                    reply(bot, in_chat, "Command queue is empty.");
+                } else {
+                    let mut line = format!("Queue ({}): ", entries.len());
+                    for entry in entries {
+                        if line.len() + entry.len() + 3 > 200 {
+                            reply(bot, in_chat, &line);
+                            line = format!("Queue (cont): {entry}");
+                        } else {
+                            if !line.ends_with(": ") {
+                                line.push_str(" | ");
+                            }
+                            line.push_str(&entry);
+                        }
+                    }
+                    if !line.is_empty() {
+                        reply(bot, in_chat, &line);
+                    }
+                }
+            }
+            QueueAction::Clear => {
+                let cleared = state.0.lock().clear_command_queue();
+                reply(
+                    bot,
+                    in_chat,
+                    &format!("Cleared {cleared} queued command(s)."),
+                );
+            }
+            QueueAction::Skip => {
+                bot.stop_pathfinding();
+                mining::stop_mining(bot);
+                let next_cmd = {
+                    let mut rt = state.0.lock();
+                    rt.stop();
+                    rt.pop_queued_command()
+                };
+                match next_cmd {
+                    Some(next) => {
+                        reply(
+                            bot,
+                            in_chat,
+                            &format!("Skipped current job; starting: {}", next.summary()),
+                        );
+                        apply_command(bot, state, sender, next, in_chat);
+                    }
+                    None => reply(bot, in_chat, "Stopped current job; command queue is empty."),
+                }
+            }
+        },
+        BotCommand::Inventory => {
+            let Ok(menu) = bot.menu() else {
+                reply(bot, in_chat, "Inventory unavailable yet.");
+                return;
+            };
+            let slots = menu.slots();
+            let main_slice = slots
+                .get(equipment::PLAYER_MAIN_START..=equipment::PLAYER_HOTBAR_END)
+                .unwrap_or(slots.as_slice());
+            let empty_slots = equipment::empty_main_inventory_slots(bot);
+            for chunk in format_inventory_chunks(main_slice, empty_slots, 200) {
+                reply(bot, in_chat, &chunk);
+            }
+        }
+        BotCommand::Pickup { radius } => {
+            bot.stop_pathfinding();
+            mining::stop_mining(bot);
+            let r = {
+                let mut rt = state.0.lock();
+                let r = radius
+                    .map(pickup::clamp_pickup_radius)
+                    .unwrap_or_else(|| rt.config.behavior.clamped_pickup_radius());
+                rt.set_mode(BotMode::Pickup { radius: r });
+                r
+            };
+            reply(
+                bot,
+                in_chat,
+                &format!("Collecting nearby drops within {r:.1} blocks."),
+            );
+        }
         BotCommand::Logs => {
             let path = state.0.lock().log_file_path.clone();
             match path {
@@ -815,9 +1036,14 @@ fn apply_command(
         BotCommand::Status => {
             let vitals = perception::vital_status(bot);
             let rt = state.0.lock();
+            let queue_info = if rt.command_queue.is_empty() {
+                String::new()
+            } else {
+                format!(", queued={}", rt.command_queue.len())
+            };
             let status = match vitals {
                 Some(v) => format!(
-                    "mode={}, hp={:.1}, food={} (sat={:.1}), pos=({:.1},{:.1},{:.1})",
+                    "mode={}, hp={:.1}, food={} (sat={:.1}), pos=({:.1},{:.1},{:.1}){queue_info}",
                     rt.active_status,
                     v.health,
                     v.food,
@@ -826,7 +1052,7 @@ fn apply_command(
                     v.position.y,
                     v.position.z
                 ),
-                None => format!("mode={}", rt.active_status),
+                None => format!("mode={}{queue_info}", rt.active_status),
             };
             reply(bot, in_chat, &status);
         }
@@ -840,9 +1066,9 @@ fn apply_command(
 
 fn help_lines(topic: Option<&str>) -> Vec<&'static str> {
     match topic {
-        Some("move" | "follow") => vec![
-            "Move commands: !follow [me|player], !come, !stay, !stop",
-            "Examples: !follow me | !follow Steve | !come | !stop",
+        Some("move" | "follow" | "goto") => vec![
+            "Move commands: !follow [me|player], !come, !goto <x> <y> <z>, !home, !pause, !resume, !stay, !stop",
+            "Examples: !follow me | !goto 10 64 -20 | !home | !pause | !resume | !stop",
         ],
         Some("mine") => vec![
             "Mine commands: !mine <block_name> [count], !mineat <x> <y> <z>",
@@ -852,22 +1078,22 @@ fn help_lines(topic: Option<&str>) -> Vec<&'static str> {
             "Build commands: !place <block> <x> <y> <z>, !build <pillar|wall|floor|shelter|file>",
             "Examples: !build wall cobblestone 5 3 | !build shelter oak_planks | !build file house.json",
         ],
-        Some("work") => vec![
-            "Work jobs: !work woodcut [noreplant], !work quarry [r depth | x1 y1 z1 x2 y2 z2], !work farm, !work deposit, !work guard [r]",
-            "Stations: !setbed [x y z], !sleep, !autosleep <on|off>, !setsupply [x y z], !setdropoff [x y z], !restock, !deposit, !logs",
+        Some("work" | "queue" | "pickup") => vec![
+            "Work jobs: !work woodcut [noreplant], !work quarry [r depth | x1 y1 z1 x2 y2 z2], !work farm, !work deposit, !work guard [r], !pickup [radius]",
+            "Queue & stations: !queue <add <cmd>|list|clear|skip>, !setbed [x y z], !sleep, !autosleep <on|off>, !setsupply, !setdropoff, !restock, !deposit, !logs",
         ],
-        Some("gear" | "equip" | "eat") => vec![
-            "Gear & survival: !equip, !eat, !restock (pull missing gear/food from supply chest), !sleep, !status",
+        Some("gear" | "equip" | "eat" | "inventory" | "inv") => vec![
+            "Gear & survival: !equip, !eat, !inventory (!inv), !restock (pull missing gear/food from supply chest), !sleep, !status",
         ],
         Some("fight" | "combat" | "guard") => vec![
             "Combat commands: !fight on (auto self-defense), !fight off, !fight hunt (seek monsters), !guard [radius]",
         ],
         _ => vec![
             "What I can do (use !command or bare command from trusted players):",
-            "[Move] !follow [me|name], !come, !stay, !stop (auto-deposits task items if drop-off chest set)",
-            "[Mine/Build] !mine <block> [n], !place <block> <x> <y> <z>, !build <pillar|wall|floor|shelter|file>",
-            "[Work/Stations] !work <woodcut|quarry|farm|deposit|guard>, !setbed, !sleep, !setsupply, !setdropoff, !restock, !logs",
-            "[Gear/Fight] !equip, !eat, !fight <on|off|hunt>, !status | Tip: !help <move|mine|build|work|gear|fight>",
+            "[Move] !follow [me|name], !come, !goto <x> <y> <z>, !home, !pause, !resume, !stay, !stop",
+            "[Mine/Build] !mine <block> [n], !mineat <x> <y> <z>, !place <block> <x> <y> <z>, !build <pillar|wall|floor|shelter|file>",
+            "[Work/Queue] !work <woodcut|quarry|farm|deposit|guard>, !pickup [radius], !queue <add|list|clear|skip>, !setbed, !sleep, !setsupply, !setdropoff, !restock",
+            "[Gear/Fight] !equip, !eat, !inventory, !fight <on|off|hunt>, !status, !logs | Tip: !help <move|mine|build|work|gear|fight>",
         ],
     }
 }

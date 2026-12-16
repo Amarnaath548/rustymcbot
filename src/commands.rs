@@ -1,9 +1,15 @@
-use std::path::{Component, PathBuf};
+use std::{
+    collections::HashMap,
+    path::{Component, PathBuf},
+};
 
 use azalea::{
     BlockPos,
     core::identifier::Identifier,
-    registry::builtin::BlockKind,
+    registry::{
+        builtin::{BlockKind, ItemKind},
+        item::ItemStack,
+    },
 };
 
 #[derive(Debug, Clone, PartialEq)]
@@ -52,29 +58,107 @@ pub enum FightSetting {
 }
 
 #[derive(Debug, Clone, PartialEq)]
+pub enum QueueAction {
+    Add(Box<BotCommand>),
+    List,
+    Clear,
+    Skip,
+}
+
+#[derive(Debug, Clone, PartialEq)]
 pub enum BotCommand {
-    Follow { target: Option<String> },
+    Follow {
+        target: Option<String>,
+    },
     Come,
     Stay,
     Stop,
-    Mine { block: BlockKind, count: Option<usize> },
-    MineAt { pos: BlockPos },
+    Goto {
+        pos: BlockPos,
+    },
+    Home,
+    Pause,
+    Resume,
+    Mine {
+        block: BlockKind,
+        count: Option<usize>,
+    },
+    MineAt {
+        pos: BlockPos,
+    },
     Build(BuildSpec),
     Work(WorkSpec),
     Equip,
     Eat,
     Fight(FightSetting),
     SetHome,
-    SetBed { pos: Option<BlockPos> },
+    SetBed {
+        pos: Option<BlockPos>,
+    },
     Sleep,
-    AutoSleep { enabled: bool },
-    SetSupply { pos: Option<BlockPos> },
-    SetDropoff { pos: Option<BlockPos> },
+    AutoSleep {
+        enabled: bool,
+    },
+    SetSupply {
+        pos: Option<BlockPos>,
+    },
+    SetDropoff {
+        pos: Option<BlockPos>,
+    },
     Restock,
     Deposit,
+    Queue(QueueAction),
+    Inventory,
+    Pickup {
+        radius: Option<f64>,
+    },
     Logs,
     Status,
-    Help { topic: Option<String> },
+    Help {
+        topic: Option<String>,
+    },
+}
+
+impl BotCommand {
+    pub fn summary(&self) -> String {
+        match self {
+            BotCommand::Follow { target: Some(t) } => format!("follow {t}"),
+            BotCommand::Follow { target: None } => "follow me".to_owned(),
+            BotCommand::Come => "come".to_owned(),
+            BotCommand::Stay => "stay".to_owned(),
+            BotCommand::Stop => "stop".to_owned(),
+            BotCommand::Goto { pos } => format!("goto {} {} {}", pos.x, pos.y, pos.z),
+            BotCommand::Home => "home".to_owned(),
+            BotCommand::Pause => "pause".to_owned(),
+            BotCommand::Resume => "resume".to_owned(),
+            BotCommand::Mine {
+                block,
+                count: Some(c),
+            } => format!("mine {block:?} {c}"),
+            BotCommand::Mine { block, count: None } => format!("mine {block:?}"),
+            BotCommand::MineAt { pos } => format!("mineat {} {} {}", pos.x, pos.y, pos.z),
+            BotCommand::Build(spec) => format!("build {spec:?}"),
+            BotCommand::Work(spec) => format!("work {spec:?}"),
+            BotCommand::Equip => "equip".to_owned(),
+            BotCommand::Eat => "eat".to_owned(),
+            BotCommand::Fight(s) => format!("fight {s:?}"),
+            BotCommand::SetHome => "sethome".to_owned(),
+            BotCommand::SetBed { pos } => format!("setbed {pos:?}"),
+            BotCommand::Sleep => "sleep".to_owned(),
+            BotCommand::AutoSleep { enabled } => format!("autosleep {enabled}"),
+            BotCommand::SetSupply { pos } => format!("setsupply {pos:?}"),
+            BotCommand::SetDropoff { pos } => format!("setdropoff {pos:?}"),
+            BotCommand::Restock => "restock".to_owned(),
+            BotCommand::Deposit => "deposit".to_owned(),
+            BotCommand::Queue(act) => format!("queue {act:?}"),
+            BotCommand::Inventory => "inventory".to_owned(),
+            BotCommand::Pickup { radius: Some(r) } => format!("pickup {r:.1}"),
+            BotCommand::Pickup { radius: None } => "pickup".to_owned(),
+            BotCommand::Logs => "logs".to_owned(),
+            BotCommand::Status => "status".to_owned(),
+            BotCommand::Help { topic } => format!("help {topic:?}"),
+        }
+    }
 }
 
 pub fn parse_block_kind(name: &str) -> Result<BlockKind, String> {
@@ -127,6 +211,10 @@ pub fn parse_command(
         "come" => Ok(BotCommand::Come),
         "stay" => Ok(BotCommand::Stay),
         "stop" => Ok(BotCommand::Stop),
+        "goto" => parse_goto(args),
+        "home" => Ok(BotCommand::Home),
+        "pause" => Ok(BotCommand::Pause),
+        "resume" => Ok(BotCommand::Resume),
         "equip" => Ok(BotCommand::Equip),
         "eat" => Ok(BotCommand::Eat),
         "sethome" => Ok(BotCommand::SetHome),
@@ -141,6 +229,9 @@ pub fn parse_command(
         }
         "restock" => Ok(BotCommand::Restock),
         "deposit" => Ok(BotCommand::Deposit),
+        "queue" => parse_queue(args, prefix),
+        "inventory" | "inv" => Ok(BotCommand::Inventory),
+        "pickup" => parse_pickup(args),
         "logs" | "savelog" => Ok(BotCommand::Logs),
         "status" => Ok(BotCommand::Status),
         "help" | "commands" | "?" => Ok(BotCommand::Help {
@@ -224,7 +315,10 @@ fn parse_build(args: &[&str]) -> Result<BotCommand, String> {
             )?;
             let height = args
                 .get(2)
-                .map(|s| s.parse::<i32>().map_err(|_| format!("Invalid height '{s}'")))
+                .map(|s| {
+                    s.parse::<i32>()
+                        .map_err(|_| format!("Invalid height '{s}'"))
+                })
                 .transpose()?
                 .unwrap_or(4)
                 .clamp(1, 64);
@@ -243,7 +337,10 @@ fn parse_build(args: &[&str]) -> Result<BotCommand, String> {
                 .clamp(1, 32);
             let height = args
                 .get(3)
-                .map(|s| s.parse::<i32>().map_err(|_| format!("Invalid height '{s}'")))
+                .map(|s| {
+                    s.parse::<i32>()
+                        .map_err(|_| format!("Invalid height '{s}'"))
+                })
                 .transpose()?
                 .unwrap_or(3)
                 .clamp(1, 16);
@@ -342,7 +439,10 @@ fn parse_work(args: &[&str]) -> Result<BotCommand, String> {
             } else {
                 let radius = args
                     .get(1)
-                    .map(|s| s.parse::<i32>().map_err(|_| format!("Invalid radius '{s}'")))
+                    .map(|s| {
+                        s.parse::<i32>()
+                            .map_err(|_| format!("Invalid radius '{s}'"))
+                    })
                     .transpose()?
                     .unwrap_or(2)
                     .clamp(1, 16);
@@ -388,6 +488,28 @@ fn parse_guard(args: &[&str]) -> Result<BotCommand, String> {
     Ok(BotCommand::Work(WorkSpec::Guard { radius }))
 }
 
+fn parse_pickup(args: &[&str]) -> Result<BotCommand, String> {
+    if args.len() > 1 {
+        return Err("Usage: pickup [radius]".to_owned());
+    }
+    let radius = args
+        .first()
+        .map(|s| {
+            s.parse::<f64>()
+                .ok()
+                .filter(|r| r.is_finite())
+                .map(|r| {
+                    r.clamp(
+                        crate::config::PICKUP_RADIUS_MIN,
+                        crate::config::PICKUP_RADIUS_MAX,
+                    )
+                })
+                .ok_or_else(|| format!("Invalid radius '{s}'"))
+        })
+        .transpose()?;
+    Ok(BotCommand::Pickup { radius })
+}
+
 fn parse_optional_pos(args: &[&str], cmd_name: &str) -> Result<Option<BlockPos>, String> {
     if args.is_empty() {
         return Ok(None);
@@ -407,6 +529,132 @@ fn parse_autosleep(args: &[&str]) -> Result<BotCommand, String> {
         Some("off" | "false" | "disable") => Ok(BotCommand::AutoSleep { enabled: false }),
         _ => Err("Usage: autosleep <on|off>".to_owned()),
     }
+}
+
+const MAX_GOTO_XZ: i32 = 30_000_000;
+const MIN_GOTO_Y: i32 = -2048;
+const MAX_GOTO_Y: i32 = 2048;
+
+fn parse_goto(args: &[&str]) -> Result<BotCommand, String> {
+    if args.len() != 3 {
+        return Err("Usage: goto <x> <y> <z>".to_owned());
+    }
+    let x = parse_i32(args.first(), "x")?;
+    let y = parse_i32(args.get(1), "y")?;
+    let z = parse_i32(args.get(2), "z")?;
+    if !(-MAX_GOTO_XZ..=MAX_GOTO_XZ).contains(&x)
+        || !(MIN_GOTO_Y..=MAX_GOTO_Y).contains(&y)
+        || !(-MAX_GOTO_XZ..=MAX_GOTO_XZ).contains(&z)
+    {
+        return Err(format!(
+            "Coordinates out of range (x/z within ±{MAX_GOTO_XZ}, y within {MIN_GOTO_Y}..={MAX_GOTO_Y})"
+        ));
+    }
+    Ok(BotCommand::Goto {
+        pos: BlockPos::new(x, y, z),
+    })
+}
+
+fn parse_queue(args: &[&str], prefix: &str) -> Result<BotCommand, String> {
+    let sub = args
+        .first()
+        .ok_or_else(|| "Usage: queue <add <command...>|list|clear|skip>".to_owned())?
+        .to_ascii_lowercase();
+    match sub.as_str() {
+        "add" => {
+            if args.len() < 2 {
+                return Err("Usage: queue add <command...>".to_owned());
+            }
+            let raw_sub = args[1..].join(" ");
+            let Some(parsed) = parse_command(&raw_sub, prefix, false) else {
+                return Err("Usage: queue add <command...>".to_owned());
+            };
+            let cmd = parsed?;
+            if matches!(cmd, BotCommand::Queue(_)) {
+                return Err("Nested !queue commands are not allowed inside !queue add.".to_owned());
+            }
+            Ok(BotCommand::Queue(QueueAction::Add(Box::new(cmd))))
+        }
+        "list" => Ok(BotCommand::Queue(QueueAction::List)),
+        "clear" => Ok(BotCommand::Queue(QueueAction::Clear)),
+        "skip" => Ok(BotCommand::Queue(QueueAction::Skip)),
+        _ => Err(format!(
+            "Unknown queue action '{sub}'. Usage: queue <add <command...>|list|clear|skip>"
+        )),
+    }
+}
+
+fn item_short_name(kind: ItemKind) -> String {
+    let ident: Identifier = kind.into();
+    ident.path().to_owned()
+}
+
+/// Formats a compact summary of inventory stacks and empty slot count,
+/// split across multiple chat chunks up to `max_len` characters without cutting entries in half.
+pub fn format_inventory_chunks(
+    slots: &[ItemStack],
+    empty_slots: usize,
+    max_len: usize,
+) -> Vec<String> {
+    let mut totals: HashMap<ItemKind, usize> = HashMap::new();
+    for stack in slots {
+        if stack.is_present() {
+            let cnt = stack.count().max(0) as usize;
+            if cnt > 0 {
+                *totals.entry(stack.kind()).or_insert(0) += cnt;
+            }
+        }
+    }
+
+    if totals.is_empty() {
+        return vec![format!("Inventory empty ({empty_slots} empty slots).")];
+    }
+
+    let mut items: Vec<(String, usize)> = totals
+        .into_iter()
+        .map(|(kind, count)| (item_short_name(kind), count))
+        .collect();
+    items.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+
+    let entries: Vec<String> = items
+        .into_iter()
+        .map(|(name, count)| format!("{name} x{count}"))
+        .collect();
+
+    let first_prefix = format!("Inv ({empty_slots} empty): ");
+    let cont_prefix = "Inv (cont): ";
+    let mut chunks = Vec::new();
+    let mut current = String::new();
+
+    for entry in entries {
+        if current.is_empty() {
+            let prefix = if chunks.is_empty() {
+                first_prefix.as_str()
+            } else {
+                cont_prefix
+            };
+            if prefix.len() + entry.len() <= max_len {
+                current.push_str(prefix);
+            }
+            current.push_str(&entry);
+        } else if current.len() + 2 + entry.len() <= max_len {
+            current.push_str(", ");
+            current.push_str(&entry);
+        } else {
+            chunks.push(current.clone());
+            current.clear();
+            if cont_prefix.len() + entry.len() <= max_len {
+                current.push_str(cont_prefix);
+            }
+            current.push_str(&entry);
+        }
+    }
+
+    if !current.is_empty() {
+        chunks.push(current);
+    }
+
+    chunks
 }
 
 #[cfg(test)]
@@ -512,7 +760,10 @@ mod tests {
             parse_command("!guard 500", "!", true),
             Some(Ok(BotCommand::Work(WorkSpec::Guard { radius: Some(64.0) })))
         );
-        assert!(matches!(parse_command("!guard nan", "!", true), Some(Err(_))));
+        assert!(matches!(
+            parse_command("!guard nan", "!", true),
+            Some(Err(_))
+        ));
 
         // Quarry boxes are capped.
         assert!(matches!(
@@ -535,5 +786,191 @@ mod tests {
                 path: PathBuf::from("blueprints").join("house.json"),
             })))
         );
+    }
+
+    #[test]
+    fn parses_navigation_pause_inventory_and_queue_commands() {
+        assert_eq!(
+            parse_command("!goto 10 64 -20", "!", true),
+            Some(Ok(BotCommand::Goto {
+                pos: BlockPos::new(10, 64, -20),
+            }))
+        );
+        assert!(matches!(
+            parse_command("!goto 10.5 64 -20", "!", true),
+            Some(Err(_))
+        ));
+        assert!(matches!(
+            parse_command("!goto 30000001 64 0", "!", true),
+            Some(Err(_))
+        ));
+        assert!(matches!(
+            parse_command("!goto 0 5000 0", "!", true),
+            Some(Err(_))
+        ));
+        assert!(matches!(
+            parse_command("!goto 10 64", "!", true),
+            Some(Err(_))
+        ));
+
+        assert_eq!(
+            parse_command("!home", "!", true),
+            Some(Ok(BotCommand::Home))
+        );
+        assert_eq!(
+            parse_command("!pause", "!", true),
+            Some(Ok(BotCommand::Pause))
+        );
+        assert_eq!(
+            parse_command("!resume", "!", true),
+            Some(Ok(BotCommand::Resume))
+        );
+        assert_eq!(
+            parse_command("!inventory", "!", true),
+            Some(Ok(BotCommand::Inventory))
+        );
+        assert_eq!(
+            parse_command("!inv", "!", true),
+            Some(Ok(BotCommand::Inventory))
+        );
+
+        // Queue add supports both bare and prefixed subcommands.
+        assert_eq!(
+            parse_command("!queue add mine oak_log 8", "!", true),
+            Some(Ok(BotCommand::Queue(QueueAction::Add(Box::new(
+                BotCommand::Mine {
+                    block: BlockKind::OakLog,
+                    count: Some(8),
+                }
+            )))))
+        );
+        assert_eq!(
+            parse_command("!queue add !goto 1 64 2", "!", true),
+            Some(Ok(BotCommand::Queue(QueueAction::Add(Box::new(
+                BotCommand::Goto {
+                    pos: BlockPos::new(1, 64, 2),
+                }
+            )))))
+        );
+        assert_eq!(
+            parse_command("!queue list", "!", true),
+            Some(Ok(BotCommand::Queue(QueueAction::List)))
+        );
+        assert_eq!(
+            parse_command("!queue clear", "!", true),
+            Some(Ok(BotCommand::Queue(QueueAction::Clear)))
+        );
+        assert_eq!(
+            parse_command("!queue skip", "!", true),
+            Some(Ok(BotCommand::Queue(QueueAction::Skip)))
+        );
+
+        // Nested !queue is rejected.
+        assert!(matches!(
+            parse_command("!queue add queue list", "!", true),
+            Some(Err(_))
+        ));
+        assert!(matches!(
+            parse_command("!queue add !queue skip", "!", true),
+            Some(Err(_))
+        ));
+        assert!(matches!(
+            parse_command("!queue add", "!", true),
+            Some(Err(_))
+        ));
+        assert!(matches!(
+            parse_command("!queue add !", "!", true),
+            Some(Err(_))
+        ));
+    }
+
+    #[test]
+    fn formats_inventory_chunks_without_splitting_entries() {
+        let empty = format_inventory_chunks(&[const { ItemStack::Empty }; 3], 3, 200);
+        assert_eq!(empty, vec!["Inventory empty (3 empty slots)."]);
+
+        // Aggregates identical item kinds and sorts descending by count.
+        let small = format_inventory_chunks(
+            &[
+                ItemStack::new(ItemKind::Cobblestone, 32),
+                ItemStack::new(ItemKind::OakLog, 16),
+                ItemStack::new(ItemKind::Cobblestone, 64),
+                ItemStack::Empty,
+            ],
+            1,
+            200,
+        );
+        assert_eq!(small, vec!["Inv (1 empty): cobblestone x96, oak_log x16"]);
+
+        // Long inventory splits cleanly across <= 200 char messages without cutting entries.
+        let many = vec![
+            ItemStack::new(ItemKind::Cobblestone, 64),
+            ItemStack::new(ItemKind::CobbledDeepslate, 64),
+            ItemStack::new(ItemKind::OakLog, 64),
+            ItemStack::new(ItemKind::SpruceLog, 64),
+            ItemStack::new(ItemKind::BirchLog, 64),
+            ItemStack::new(ItemKind::IronIngot, 32),
+            ItemStack::new(ItemKind::GoldIngot, 16),
+            ItemStack::new(ItemKind::Diamond, 8),
+            ItemStack::new(ItemKind::Coal, 48),
+            ItemStack::new(ItemKind::CookedBeef, 24),
+            ItemStack::new(ItemKind::Torch, 64),
+            ItemStack::new(ItemKind::IronPickaxe, 1),
+            ItemStack::new(ItemKind::IronAxe, 1),
+            ItemStack::new(ItemKind::IronShovel, 1),
+            ItemStack::new(ItemKind::WheatSeeds, 30),
+        ];
+        let chunks = format_inventory_chunks(&many, 21, 200);
+        assert!(chunks.len() >= 2, "expected multi-chunk split: {chunks:?}");
+        for chunk in &chunks {
+            assert!(
+                chunk.len() <= 200,
+                "chunk exceeded 200 chars ({}): {chunk}",
+                chunk.len()
+            );
+            assert!(!chunk.ends_with(','));
+            assert!(!chunk.ends_with(", "));
+        }
+        let joined = chunks.join(" ");
+        assert!(joined.contains("cobblestone x64"));
+        assert!(joined.contains("cobbled_deepslate x64"));
+        assert!(joined.contains("wheat_seeds x30"));
+        assert!(joined.contains("iron_pickaxe x1"));
+    }
+
+    #[test]
+    fn parses_pickup_command_and_validates_radius() {
+        assert_eq!(
+            parse_command("!pickup", "!", true),
+            Some(Ok(BotCommand::Pickup { radius: None }))
+        );
+        assert_eq!(
+            parse_command("!pickup 12.5", "!", true),
+            Some(Ok(BotCommand::Pickup { radius: Some(12.5) }))
+        );
+        assert_eq!(
+            parse_command("!pickup 0.2", "!", true),
+            Some(Ok(BotCommand::Pickup { radius: Some(1.0) }))
+        );
+        assert_eq!(
+            parse_command("!pickup 99", "!", true),
+            Some(Ok(BotCommand::Pickup { radius: Some(24.0) }))
+        );
+        assert!(matches!(
+            parse_command("!pickup nan", "!", true),
+            Some(Err(_))
+        ));
+        assert!(matches!(
+            parse_command("!pickup inf", "!", true),
+            Some(Err(_))
+        ));
+        assert!(matches!(
+            parse_command("!pickup abc", "!", true),
+            Some(Err(_))
+        ));
+        assert!(matches!(
+            parse_command("!pickup 8 extra", "!", true),
+            Some(Err(_))
+        ));
     }
 }
