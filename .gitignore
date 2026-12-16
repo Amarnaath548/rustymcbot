@@ -1,0 +1,17 @@
+# Rust build artifacts and backups
+/target/
+**/*.rs.bk
+*.pdb
+
+# Bot session logs
+/logs/
+*.log
+
+# Local secrets / auth caches
+.env
+*.secret
+azalea-auth-cache*
+
+# OS / editor noise
+.DS_Store
+Thumbs.db

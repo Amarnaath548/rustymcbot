@@ -1,0 +1,869 @@
+mod building;
+mod combat;
+mod commands;
+mod config;
+mod equipment;
+mod mining;
+mod movement;
+mod perception;
+mod state;
+mod work;
+
+use std::{
+    fs::{File, OpenOptions},
+    io::{self, Write},
+    path::Path,
+    sync::Arc,
+    time::Duration,
+};
+
+// MinGW-w64 UCRT headers (GCC 16) inline `nanosleep` to `nanosleep64`, while
+// Rust's x86_64-pc-windows-gnu self-contained `libpthread.a` only exports `nanosleep`.
+#[cfg(all(target_os = "windows", target_env = "gnu"))]
+#[repr(C)]
+pub struct Timespec64 {
+    tv_sec: i64,
+    tv_nsec: std::ffi::c_long,
+}
+
+#[cfg(all(target_os = "windows", target_env = "gnu"))]
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nanosleep64(req: *const Timespec64, rem: *mut Timespec64) -> std::ffi::c_int {
+    if req.is_null() {
+        return -1;
+    }
+    let ts = unsafe { &*req };
+    if ts.tv_sec < 0 || ts.tv_nsec < 0 || ts.tv_nsec >= 1_000_000_000 {
+        return -1;
+    }
+    std::thread::sleep(Duration::new(ts.tv_sec as u64, ts.tv_nsec as u32));
+    if !rem.is_null() {
+        unsafe {
+            (*rem).tv_sec = 0;
+            (*rem).tv_nsec = 0;
+        }
+    }
+    0
+}
+
+use azalea::{
+    BlockPos, Client, ClientBuilder, Event,
+    app::{App, Plugin},
+    block::BlockStates,
+    client_inventory::SetSelectedHotbarSlotEvent,
+    core::{game_type::GameMode, tick::GameTick},
+    ecs::prelude::*,
+    entity::{
+        ActiveEffects, Attributes, FluidOnEyes, Physics, inventory::Inventory,
+        mining::get_mine_progress,
+    },
+    local_player::WorldHolder,
+    mining::{MineBlockPos, MineItem, MineProgress, Mining, MiningSystems, StartMiningBlockEvent},
+    pathfinder::{PathfinderClientExt, PathfinderSystems},
+    prelude::*,
+    protocol::packets::game::{ClientboundGamePacket, c_game_event::EventType},
+    registry::{
+        builtin::BlockKind,
+        data::WorldClock,
+        tags::blocks::BEDS,
+    },
+};
+use parking_lot::Mutex;
+use tokio::io::{AsyncBufReadExt, BufReader};
+use tracing::{error, info, warn};
+use tracing_subscriber::{layer::SubscriberExt, util::SubscriberInitExt};
+
+use crate::{
+    commands::{BotCommand, FightSetting, WorkSpec, parse_command},
+    config::{AuthMode, BotConfig},
+    state::{BotMode, BuildTask, MineTask, State, WorkJob},
+};
+
+const CONFIG_PATH: &str = "config.toml";
+
+#[derive(Clone)]
+struct SharedLogFile(Arc<Mutex<File>>);
+
+impl Write for SharedLogFile {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.0.lock().write(buf)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.0.lock().flush()
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for SharedLogFile {
+    type Writer = Self;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        self.clone()
+    }
+}
+
+fn init_logging(config: &BotConfig) -> Option<String> {
+    let env_filter = tracing_subscriber::EnvFilter::try_from_default_env()
+        .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info"));
+
+    let mut log_path_str = None;
+    let file_writer = if config.logging.enabled {
+        let dir = Path::new(&config.logging.dir);
+        if std::fs::create_dir_all(dir).is_ok() {
+            let filename = format!(
+                "mc26_bot_{}.log",
+                chrono::Local::now().format("%Y%m%d_%H%M%S")
+            );
+            let full_path = dir.join(&filename);
+            if let Ok(file) = OpenOptions::new().create(true).append(true).open(&full_path) {
+                log_path_str = Some(full_path.to_string_lossy().into_owned());
+                Some(SharedLogFile(Arc::new(Mutex::new(file))))
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let stdout_layer = tracing_subscriber::fmt::layer().with_writer(io::stdout);
+    let file_layer = file_writer.map(|w| {
+        tracing_subscriber::fmt::layer()
+            .with_ansi(false)
+            .with_writer(w)
+    });
+
+    tracing_subscriber::registry()
+        .with(env_filter)
+        .with(stdout_layer)
+        .with(file_layer)
+        .init();
+
+    log_path_str
+}
+
+#[tokio::main]
+async fn main() -> AppExit {
+    let cfg_path = Path::new(CONFIG_PATH);
+    let config = match BotConfig::load_or_default(cfg_path) {
+        Ok(cfg) => cfg,
+        Err(err) => {
+            eprintln!("Failed to load config.toml: {err:?}");
+            return AppExit::from_code(1);
+        }
+    };
+
+    let log_file_path = init_logging(&config);
+    if let Some(path) = &log_file_path {
+        info!("Saving session logs to {path}");
+    }
+
+    let account = match config.connection.auth_mode {
+        AuthMode::Offline => Account::offline(&config.connection.bot_username),
+        AuthMode::Microsoft => {
+            let key = if config.connection.microsoft_email.trim().is_empty() {
+                config.connection.bot_username.as_str()
+            } else {
+                config.connection.microsoft_email.as_str()
+            };
+            match Account::microsoft(key).await {
+                Ok(acc) => acc,
+                Err(err) => {
+                    error!("Microsoft auth failed: {err:?}");
+                    return AppExit::from_code(1);
+                }
+            }
+        }
+    };
+
+    let server = config.connection.server.clone();
+    let state = State::new(config);
+    state.0.lock().log_file_path = log_file_path;
+    info!("Connecting to Minecraft 26.3 server {server}...");
+
+    ClientBuilder::new()
+        .add_plugins(AutoToolFixPlugin)
+        .set_handler(handle_event)
+        .set_state(state)
+        .start(account, server)
+        .await
+}
+
+struct AutoToolFixPlugin;
+
+impl Plugin for AutoToolFixPlugin {
+    fn build(&self, app: &mut App) {
+        app.add_systems(
+            GameTick,
+            (
+                fix_pathfinder_mining_tool.after(PathfinderSystems),
+                fix_azalea_mine_progress.before(MiningSystems),
+            ),
+        );
+    }
+}
+
+#[allow(clippy::type_complexity)]
+fn fix_azalea_mine_progress(
+    mut query: Query<(
+        &WorldHolder,
+        &GameMode,
+        &Inventory,
+        &MineBlockPos,
+        &MineItem,
+        &ActiveEffects,
+        &FluidOnEyes,
+        &Physics,
+        &Attributes,
+        &Mining,
+        &mut MineProgress,
+    )>,
+) {
+    for (
+        world_holder,
+        &game_mode,
+        inventory,
+        mine_pos,
+        mine_item,
+        active_effects,
+        fluid_on_eyes,
+        physics,
+        attributes,
+        mining,
+        mut mine_progress,
+    ) in &mut query
+    {
+        if game_mode == GameMode::Creative {
+            continue;
+        }
+        let is_same = mine_pos.0 == Some(mining.pos) && inventory.held_item() == &**mine_item;
+        if !mining.force && !is_same {
+            continue;
+        }
+        let Some(block_state) = world_holder.shared.read().get_block_state(mining.pos) else {
+            continue;
+        };
+        if block_state.is_air() {
+            continue;
+        }
+        let trait_block = block_state.to_trait();
+        let azalea_prog = get_mine_progress(
+            &*trait_block,
+            mine_item,
+            fluid_on_eyes,
+            physics,
+            attributes,
+            active_effects,
+        );
+        let vanilla_prog = equipment::vanilla_mine_progress(
+            &*trait_block,
+            mine_item,
+            fluid_on_eyes,
+            physics,
+            attributes,
+            active_effects,
+        );
+        let delta = (vanilla_prog - azalea_prog).max(0.0);
+        if delta > 0.0 {
+            mine_progress.0 += delta;
+        }
+    }
+}
+
+fn fix_pathfinder_mining_tool(
+    mut commands: Commands,
+    mut start_mining_events: MessageReader<StartMiningBlockEvent>,
+    query: Query<(&Inventory, &WorldHolder)>,
+) {
+    for event in start_mining_events.read() {
+        if let Ok((inventory, world_holder)) = query.get(event.entity)
+            && let Some(block_state) = world_holder.shared.read().get_block_state(event.position)
+        {
+            let best_slot = equipment::best_hotbar_tool_slot(
+                &inventory.inventory_menu,
+                block_state,
+                inventory.selected_hotbar_slot,
+            );
+            if best_slot != inventory.selected_hotbar_slot {
+                commands.trigger(SetSelectedHotbarSlotEvent {
+                    entity: event.entity,
+                    slot: best_slot,
+                });
+            }
+        }
+    }
+}
+
+async fn handle_event(bot: Client, event: Event, state: State) -> eyre::Result<()> {
+    match event {
+        Event::Spawn => {
+            let should_spawn_workers = {
+                let mut rt = state.0.lock();
+                if rt.worker_started {
+                    false
+                } else {
+                    rt.worker_started = true;
+                    rt.active_status = "ready".to_owned();
+                    true
+                }
+            };
+
+            if should_spawn_workers {
+                let players: Vec<String> = bot
+                    .tab_list()
+                    .map(|tl| tl.values().map(|p| p.profile.name.clone()).collect())
+                    .unwrap_or_default();
+                let trusted = state.0.lock().config.owners.trusted.clone();
+                info!(
+                    "Bot '{}' spawned! Online players={:?}, trusted_owners={:?}",
+                    bot.username(),
+                    players,
+                    trusted
+                );
+                let brain_bot = bot.clone();
+                let brain_state = state.clone();
+                tokio::spawn(async move {
+                    work::run_bot_brain(brain_bot, brain_state).await;
+                });
+
+                let cli_bot = bot.clone();
+                let cli_state = state.clone();
+                tokio::spawn(async move {
+                    run_stdin_loop(cli_bot, cli_state).await;
+                });
+            }
+        }
+        Event::Chat(packet) => {
+            let sender = packet.sender().or_else(|| {
+                let uuid = packet.sender_uuid()?;
+                bot.tab_list()
+                    .ok()?
+                    .get(&uuid)
+                    .map(|info| info.profile.name.clone())
+            });
+            let content = packet.content();
+            let raw_message = packet.message().to_string();
+
+            let Some(sender) = sender else {
+                tracing::debug!("[chat] ignoring system/unattributed message: {raw_message:?}");
+                return Ok(());
+            };
+            if sender.eq_ignore_ascii_case(&bot.username()) {
+                return Ok(());
+            }
+
+            let (is_trusted, prefix, trusted_list) = {
+                let rt = state.0.lock();
+                (
+                    rt.config.is_trusted_owner(&sender),
+                    rt.config.owners.command_prefix.clone(),
+                    rt.config.owners.trusted.clone(),
+                )
+            };
+
+            info!("[chat] <{sender}> {content}");
+
+            if !is_trusted {
+                info!(
+                    "Ignoring chat from untrusted sender '{sender}' (trusted={trusted_list:?}). Update config.toml if this is you."
+                );
+                return Ok(());
+            }
+
+            let has_prefix = !prefix.is_empty() && content.trim_start().starts_with(&prefix);
+            if has_prefix {
+                if let Some(parsed) = parse_command(&content, &prefix, true) {
+                    match parsed {
+                        Ok(cmd) => apply_command(&bot, &state, Some(&sender), cmd, true),
+                        Err(msg) => reply(&bot, true, &msg),
+                    }
+                }
+            } else if let Some(Ok(cmd)) = parse_command(&content, &prefix, false) {
+                apply_command(&bot, &state, Some(&sender), cmd, true);
+            }
+        }
+        Event::Packet(packet) => match packet.as_ref() {
+            ClientboundGamePacket::SetTime(p) => {
+                if let Some(clock) = p
+                    .clock_updates
+                    .get(&WorldClock::Overworld)
+                    .or_else(|| p.clock_updates.values().next())
+                {
+                    state.0.lock().world_time_ticks = Some(clock.total_ticks);
+                }
+            }
+            ClientboundGamePacket::GameEvent(g) => {
+                let mut rt = state.0.lock();
+                match g.event {
+                    EventType::StartRaining => rt.is_raining = true,
+                    EventType::StopRaining => {
+                        rt.is_raining = false;
+                        rt.is_thundering = false;
+                    }
+                    EventType::RainLevelChange => rt.is_raining = g.param > 0.2,
+                    EventType::ThunderLevelChange => rt.is_thundering = g.param > 0.2,
+                    _ => {}
+                }
+            }
+            _ => {}
+        },
+        Event::Death(_) => {
+            warn!("Bot died; clearing active task.");
+            bot.stop_pathfinding();
+            mining::stop_mining(&bot);
+            state.0.lock().stop();
+        }
+        Event::Disconnect(reason) => {
+            warn!("Disconnected: {reason:?}");
+        }
+        Event::ConnectionFailed(err) => {
+            error!("Connection failed: {err:?}");
+        }
+        _ => {}
+    }
+
+    Ok(())
+}
+
+async fn run_stdin_loop(bot: Client, state: State) {
+    let stdin = tokio::io::stdin();
+    let mut lines = BufReader::new(stdin).lines();
+    info!("Console ready. Type 'help' or commands like 'follow Player', 'mine oak_log 8', 'equip'.");
+    while let Ok(Some(line)) = lines.next_line().await {
+        let prefix = state.0.lock().config.owners.command_prefix.clone();
+        if let Some(parsed) = parse_command(&line, &prefix, false) {
+            match parsed {
+                Ok(cmd) => apply_command(&bot, &state, None, cmd, false),
+                Err(msg) => println!("[cmd error] {msg}"),
+            }
+        }
+    }
+}
+
+fn reply(bot: &Client, in_chat: bool, msg: &str) {
+    info!("{msg}");
+    if in_chat {
+        bot.chat(msg);
+    }
+}
+
+fn apply_command(
+    bot: &Client,
+    state: &State,
+    sender: Option<&str>,
+    cmd: BotCommand,
+    in_chat: bool,
+) {
+    match cmd {
+        BotCommand::Follow { target } => {
+            let owner = target
+                .or_else(|| sender.map(ToOwned::to_owned))
+                .or_else(|| state.0.lock().config.owners.trusted.first().cloned());
+            match owner {
+                Some(name) => {
+                    bot.stop_pathfinding();
+                    mining::stop_mining(bot);
+                    state.0.lock().set_mode(BotMode::Follow { owner: name.clone() });
+                    reply(bot, in_chat, &format!("Following {name}."));
+                }
+                None => reply(bot, in_chat, "No target player specified."),
+            }
+        }
+        BotCommand::Come => {
+            let target = sender
+                .map(ToOwned::to_owned)
+                .or_else(|| state.0.lock().config.owners.trusted.first().cloned());
+            if let Some(name) = target
+                && let Some((_, pos)) = perception::find_player_by_name(bot, &name)
+            {
+                bot.stop_pathfinding();
+                mining::stop_mining(bot);
+                state.0.lock().stop();
+                bot.start_goto(azalea::pathfinder::goals::RadiusGoal::new(pos, 2.0));
+                reply(bot, in_chat, &format!("Coming to {name}."));
+            } else {
+                reply(bot, in_chat, "Could not locate owner nearby.");
+            }
+        }
+        BotCommand::Stay | BotCommand::Stop => {
+            bot.stop_pathfinding();
+            mining::stop_mining(bot);
+            let should_auto_dropoff = {
+                let rt = state.0.lock();
+                let active_task = matches!(
+                    rt.mode,
+                    BotMode::Mine(_)
+                        | BotMode::Build(_)
+                        | BotMode::Work(WorkJob::Woodcut { .. } | WorkJob::Quarry { .. } | WorkJob::Farm)
+                        | BotMode::Hunt
+                );
+                active_task
+                    && rt.config.stations.auto_dropoff
+                    && rt.effective_dropoff_chest().is_some()
+                    && equipment::has_depositable_items(bot)
+            };
+            if should_auto_dropoff {
+                state.0.lock().set_mode(BotMode::Work(WorkJob::Deposit));
+                reply(
+                    bot,
+                    in_chat,
+                    "Task stopped; placing items into drop-off chest. (Send !stop again to cancel.)",
+                );
+            } else {
+                state.0.lock().stop();
+                reply(bot, in_chat, "Stopped.");
+            }
+        }
+        BotCommand::Mine { block, count } => {
+            bot.stop_pathfinding();
+            mining::stop_mining(bot);
+            state.0.lock().set_mode(BotMode::Mine(MineTask {
+                block,
+                remaining: count,
+                exact_pos: None,
+                skipped_positions: Vec::new(),
+            }));
+            reply(bot, in_chat, &format!("Mining {block:?} ({count:?})."));
+        }
+        BotCommand::MineAt { pos } => {
+            bot.stop_pathfinding();
+            mining::stop_mining(bot);
+            state.0.lock().set_mode(BotMode::Mine(MineTask {
+                block: BlockKind::Air,
+                remaining: Some(1),
+                exact_pos: Some(pos),
+                skipped_positions: Vec::new(),
+            }));
+            reply(bot, in_chat, &format!("Mining block at {pos:?}."));
+        }
+        BotCommand::Build(spec) => {
+            let Ok(bot_vec) = bot.position() else {
+                reply(bot, in_chat, "Position unavailable yet.");
+                return;
+            };
+            let bot_block: BlockPos = bot_vec.into();
+            match building::generate_placements(&spec, bot_block) {
+                Ok(placements) => {
+                    let count = placements.len();
+                    bot.stop_pathfinding();
+                    mining::stop_mining(bot);
+                    state.0.lock().set_mode(BotMode::Build(BuildTask {
+                        placements,
+                        index: 0,
+                    }));
+                    reply(bot, in_chat, &format!("Building {count} block(s)."));
+                }
+                Err(err) => reply(bot, in_chat, &format!("Build error: {err}")),
+            }
+        }
+        BotCommand::Work(spec) => {
+            bot.stop_pathfinding();
+            mining::stop_mining(bot);
+            match spec {
+                WorkSpec::Woodcut { replant } => {
+                    state.0.lock().set_mode(BotMode::Work(WorkJob::Woodcut { replant }));
+                    reply(bot, in_chat, "Starting woodcutting job.");
+                }
+                WorkSpec::QuarryRadius { radius, depth } => {
+                    let Ok(bot_vec) = bot.position() else {
+                        return;
+                    };
+                    let c: BlockPos = bot_vec.into();
+                    let min = BlockPos::new(c.x - radius, c.y - depth, c.z - radius);
+                    let max = BlockPos::new(c.x + radius, c.y - 1, c.z + radius);
+                    state
+                        .0
+                        .lock()
+                        .set_mode(BotMode::Work(WorkJob::Quarry { min, max }));
+                    reply(bot, in_chat, &format!("Starting quarry {min:?}..{max:?}."));
+                }
+                WorkSpec::QuarryBox { min, max } => {
+                    state
+                        .0
+                        .lock()
+                        .set_mode(BotMode::Work(WorkJob::Quarry { min, max }));
+                    reply(bot, in_chat, &format!("Starting quarry {min:?}..{max:?}."));
+                }
+                WorkSpec::Farm => {
+                    state.0.lock().set_mode(BotMode::Work(WorkJob::Farm));
+                    reply(bot, in_chat, "Starting farming job.");
+                }
+                WorkSpec::Deposit => {
+                    state.0.lock().set_mode(BotMode::Work(WorkJob::Deposit));
+                    reply(bot, in_chat, "Depositing items into chest.");
+                }
+                WorkSpec::Guard { radius } => {
+                    let r = radius.unwrap_or_else(|| state.0.lock().config.behavior.guard_radius);
+                    let anchor = bot.position().ok().map(BlockPos::from);
+                    let owner = sender.map(ToOwned::to_owned);
+                    state.0.lock().set_mode(BotMode::Guard {
+                        anchor,
+                        owner,
+                        radius: r,
+                    });
+                    reply(bot, in_chat, &format!("Guarding radius {r:.1}."));
+                }
+            }
+        }
+        BotCommand::Equip => {
+            state.0.lock().force_equip_requested = true;
+            reply(bot, in_chat, "Equipping best armor, shield, weapon, and tools.");
+        }
+        BotCommand::Eat => {
+            state.0.lock().force_eat_requested = true;
+            reply(bot, in_chat, "Eating food.");
+        }
+        BotCommand::Fight(setting) => match setting {
+            FightSetting::On => {
+                state.0.lock().self_defense = true;
+                reply(bot, in_chat, "Self-defense enabled.");
+            }
+            FightSetting::Off => {
+                let mut rt = state.0.lock();
+                rt.self_defense = false;
+                if matches!(rt.mode, BotMode::Hunt | BotMode::Guard { .. }) {
+                    rt.stop();
+                }
+                reply(bot, in_chat, "Combat disabled.");
+            }
+            FightSetting::Hunt => {
+                bot.stop_pathfinding();
+                mining::stop_mining(bot);
+                let mut rt = state.0.lock();
+                rt.self_defense = true;
+                rt.set_mode(BotMode::Hunt);
+                reply(bot, in_chat, "Hunting nearby monsters.");
+            }
+        },
+        BotCommand::SetHome => {
+            let chest = resolve_nearby_chest(bot, sender, None);
+            {
+                let mut rt = state.0.lock();
+                rt.home_chest = chest;
+                rt.dropoff_chest = chest;
+                rt.config.stations.dropoff_chest = chest.map(|p| [p.x, p.y, p.z]);
+                if let Err(err) = rt.config.save(Path::new(CONFIG_PATH)) {
+                    warn!("Failed to persist config.toml: {err:?}");
+                }
+            }
+            match chest {
+                Some(p) => reply(bot, in_chat, &format!("Drop-off / home chest saved at {p:?}.")),
+                None => reply(bot, in_chat, "No chest found nearby."),
+            }
+        }
+        BotCommand::SetBed { pos } => {
+            let bed = resolve_nearby_bed(bot, sender, pos);
+            {
+                let mut rt = state.0.lock();
+                rt.bed_pos = bed;
+                rt.config.stations.bed = bed.map(|p| [p.x, p.y, p.z]);
+                if let Err(err) = rt.config.save(Path::new(CONFIG_PATH)) {
+                    warn!("Failed to persist config.toml: {err:?}");
+                }
+            }
+            match bed {
+                Some(p) => reply(bot, in_chat, &format!("Designated bed saved at {p:?}.")),
+                None => reply(bot, in_chat, "No bed found nearby. Stand near a bed or pass x y z."),
+            }
+        }
+        BotCommand::Sleep => {
+            bot.stop_pathfinding();
+            mining::stop_mining(bot);
+            state.0.lock().sleep_requested = true;
+            reply(bot, in_chat, "Going to sleep in designated bed.");
+        }
+        BotCommand::AutoSleep { enabled } => {
+            {
+                let mut rt = state.0.lock();
+                rt.auto_sleep = enabled;
+                rt.config.stations.auto_sleep = enabled;
+                if let Err(err) = rt.config.save(Path::new(CONFIG_PATH)) {
+                    warn!("Failed to persist config.toml: {err:?}");
+                }
+            }
+            reply(
+                bot,
+                in_chat,
+                if enabled {
+                    "Auto-sleep enabled."
+                } else {
+                    "Auto-sleep disabled."
+                },
+            );
+        }
+        BotCommand::SetSupply { pos } => {
+            let chest = resolve_nearby_chest(bot, sender, pos);
+            {
+                let mut rt = state.0.lock();
+                rt.supply_chest = chest;
+                rt.config.stations.supply_chest = chest.map(|p| [p.x, p.y, p.z]);
+                if let Err(err) = rt.config.save(Path::new(CONFIG_PATH)) {
+                    warn!("Failed to persist config.toml: {err:?}");
+                }
+            }
+            match chest {
+                Some(p) => reply(bot, in_chat, &format!("Supply chest saved at {p:?}.")),
+                None => reply(bot, in_chat, "No chest found nearby. Stand near it or pass x y z."),
+            }
+        }
+        BotCommand::SetDropoff { pos } => {
+            let chest = resolve_nearby_chest(bot, sender, pos);
+            {
+                let mut rt = state.0.lock();
+                rt.dropoff_chest = chest;
+                rt.home_chest = chest;
+                rt.config.stations.dropoff_chest = chest.map(|p| [p.x, p.y, p.z]);
+                if let Err(err) = rt.config.save(Path::new(CONFIG_PATH)) {
+                    warn!("Failed to persist config.toml: {err:?}");
+                }
+            }
+            match chest {
+                Some(p) => reply(bot, in_chat, &format!("Drop-off chest saved at {p:?}.")),
+                None => reply(bot, in_chat, "No chest found nearby. Stand near it or pass x y z."),
+            }
+        }
+        BotCommand::Restock => {
+            let supply_pos = state.0.lock().supply_chest;
+            let Some(chest_pos) = supply_pos else {
+                reply(bot, in_chat, "No supply chest set. Use !setsupply near a chest.");
+                return;
+            };
+            let restock_bot = bot.clone();
+            let restock_state = state.clone();
+            let expected_gen = state.0.lock().cancel_generation;
+            tokio::spawn(async move {
+                let needs = vec![
+                    equipment::SupplyNeed::Weapon,
+                    equipment::SupplyNeed::Food,
+                    equipment::SupplyNeed::Shield,
+                    equipment::SupplyNeed::ToolCategory(equipment::ToolCategory::Pickaxe),
+                    equipment::SupplyNeed::ToolCategory(equipment::ToolCategory::Axe),
+                    equipment::SupplyNeed::ToolCategory(equipment::ToolCategory::Shovel),
+                ];
+                match equipment::restock_from_chest(
+                    &restock_bot,
+                    chest_pos,
+                    &needs,
+                    &restock_state,
+                    expected_gen,
+                )
+                .await
+                {
+                    Ok(n) => restock_bot.chat(&format!("Restocked {n} item stack(s) from supply chest.")),
+                    Err(e) => warn!("Restock failed: {e:?}"),
+                }
+            });
+            reply(bot, in_chat, "Restocking gear and food from supply chest.");
+        }
+        BotCommand::Deposit => {
+            bot.stop_pathfinding();
+            mining::stop_mining(bot);
+            state.0.lock().set_mode(BotMode::Work(WorkJob::Deposit));
+            reply(bot, in_chat, "Depositing items into drop-off chest.");
+        }
+        BotCommand::Logs => {
+            let path = state.0.lock().log_file_path.clone();
+            match path {
+                Some(p) => reply(bot, in_chat, &format!("Logs are being saved to: {p}")),
+                None => reply(bot, in_chat, "File logging is disabled in config.toml."),
+            }
+        }
+        BotCommand::Status => {
+            let vitals = perception::vital_status(bot);
+            let rt = state.0.lock();
+            let status = match vitals {
+                Some(v) => format!(
+                    "mode={}, hp={:.1}, food={} (sat={:.1}), pos=({:.1},{:.1},{:.1})",
+                    rt.active_status,
+                    v.health,
+                    v.food,
+                    v.saturation,
+                    v.position.x,
+                    v.position.y,
+                    v.position.z
+                ),
+                None => format!("mode={}", rt.active_status),
+            };
+            reply(bot, in_chat, &status);
+        }
+        BotCommand::Help { topic } => {
+            for line in help_lines(topic.as_deref()) {
+                reply(bot, in_chat, line);
+            }
+        }
+    }
+}
+
+fn help_lines(topic: Option<&str>) -> Vec<&'static str> {
+    match topic {
+        Some("move" | "follow") => vec![
+            "Move commands: !follow [me|player], !come, !stay, !stop",
+            "Examples: !follow me | !follow Steve | !come | !stop",
+        ],
+        Some("mine") => vec![
+            "Mine commands: !mine <block_name> [count], !mineat <x> <y> <z>",
+            "Examples: !mine oak_log 12 | !mine iron_ore 5 | !mineat 10 64 -20",
+        ],
+        Some("build" | "place") => vec![
+            "Build commands: !place <block> <x> <y> <z>, !build <pillar|wall|floor|shelter|file>",
+            "Examples: !build wall cobblestone 5 3 | !build shelter oak_planks | !build file house.json",
+        ],
+        Some("work") => vec![
+            "Work jobs: !work woodcut [noreplant], !work quarry [r depth | x1 y1 z1 x2 y2 z2], !work farm, !work deposit, !work guard [r]",
+            "Stations: !setbed [x y z], !sleep, !autosleep <on|off>, !setsupply [x y z], !setdropoff [x y z], !restock, !deposit, !logs",
+        ],
+        Some("gear" | "equip" | "eat") => vec![
+            "Gear & survival: !equip, !eat, !restock (pull missing gear/food from supply chest), !sleep, !status",
+        ],
+        Some("fight" | "combat" | "guard") => vec![
+            "Combat commands: !fight on (auto self-defense), !fight off, !fight hunt (seek monsters), !guard [radius]",
+        ],
+        _ => vec![
+            "What I can do (use !command or bare command from trusted players):",
+            "[Move] !follow [me|name], !come, !stay, !stop (auto-deposits task items if drop-off chest set)",
+            "[Mine/Build] !mine <block> [n], !place <block> <x> <y> <z>, !build <pillar|wall|floor|shelter|file>",
+            "[Work/Stations] !work <woodcut|quarry|farm|deposit|guard>, !setbed, !sleep, !setsupply, !setdropoff, !restock, !logs",
+            "[Gear/Fight] !equip, !eat, !fight <on|off|hunt>, !status | Tip: !help <move|mine|build|work|gear|fight>",
+        ],
+    }
+}
+
+fn anchor_pos_for_station(bot: &Client, sender: Option<&str>) -> Option<azalea::Vec3> {
+    sender
+        .and_then(|name| perception::find_player_by_name(bot, name).map(|(_, p)| p))
+        .or_else(|| bot.position().ok())
+}
+
+fn resolve_nearby_chest(
+    bot: &Client,
+    sender: Option<&str>,
+    explicit: Option<BlockPos>,
+) -> Option<BlockPos> {
+    if explicit.is_some() {
+        return explicit;
+    }
+    let anchor = anchor_pos_for_station(bot, sender)?;
+    let world = bot.world().ok()?;
+    let chest_states = BlockStates::from(
+        [BlockKind::Chest, BlockKind::TrappedChest, BlockKind::Barrel].as_slice(),
+    );
+    let found = world.read().find_block(anchor, &chest_states)?;
+    (found.center().distance_to(anchor) <= 24.0).then_some(found)
+}
+
+fn resolve_nearby_bed(
+    bot: &Client,
+    sender: Option<&str>,
+    explicit: Option<BlockPos>,
+) -> Option<BlockPos> {
+    if explicit.is_some() {
+        return explicit;
+    }
+    let anchor = anchor_pos_for_station(bot, sender)?;
+    let world = bot.world().ok()?;
+    let bed_states = BlockStates::from(&*BEDS);
+    let found = world.read().find_block(anchor, &bed_states)?;
+    (found.center().distance_to(anchor) <= 24.0).then_some(found)
+}
