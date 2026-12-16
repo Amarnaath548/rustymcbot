@@ -13,7 +13,7 @@ use std::{
     fs::{File, OpenOptions},
     io::{self, Write},
     path::Path,
-    sync::Arc,
+    sync::{Arc, OnceLock},
     time::Duration,
 };
 
@@ -179,16 +179,35 @@ async fn main() -> AppExit {
     };
 
     let server = config.connection.server.clone();
+    let auto_reconnect = config.connection.auto_reconnect;
+    let reconnect_delay = Duration::from_secs(config.connection.reconnect_delay_secs.max(1));
     let state = State::new(config);
     state.0.lock().log_file_path = log_file_path;
-    info!("Connecting to Minecraft 26.3 server {server}...");
 
-    ClientBuilder::new()
-        .add_plugins(AutoToolFixPlugin)
-        .set_handler(handle_event)
-        .set_state(state)
-        .start(account, server)
-        .await
+    let stdin_state = state.clone();
+    tokio::spawn(async move {
+        run_stdin_loop(stdin_state).await;
+    });
+
+    loop {
+        info!("Connecting to Minecraft 26.3 server {server}...");
+        let exit = ClientBuilder::new()
+            .add_plugins(AutoToolFixPlugin)
+            .set_handler(handle_event)
+            .set_state(state.clone())
+            .start(account.clone(), server.clone())
+            .await;
+
+        if !auto_reconnect {
+            return exit;
+        }
+        warn!(
+            "Connection ended ({exit:?}); reconnecting in {}s...",
+            reconnect_delay.as_secs()
+        );
+        reset_session(&state);
+        tokio::time::sleep(reconnect_delay).await;
+    }
 }
 
 struct AutoToolFixPlugin;
@@ -322,17 +341,13 @@ async fn handle_event(bot: Client, event: Event, state: State) -> eyre::Result<(
                     players,
                     trusted
                 );
+                *active_console_bot().lock() = Some(bot.clone());
                 let brain_bot = bot.clone();
                 let brain_state = state.clone();
-                tokio::spawn(async move {
+                let brain_task = tokio::spawn(async move {
                     work::run_bot_brain(brain_bot, brain_state).await;
                 });
-
-                let cli_bot = bot.clone();
-                let cli_state = state.clone();
-                tokio::spawn(async move {
-                    run_stdin_loop(cli_bot, cli_state).await;
-                });
+                state.0.lock().worker_tasks.push(brain_task);
             }
         }
         Event::Chat(packet) => {
@@ -366,22 +381,20 @@ async fn handle_event(bot: Client, event: Event, state: State) -> eyre::Result<(
             info!("[chat] <{sender}> {content}");
 
             if !is_trusted {
-                info!(
+                tracing::debug!(
                     "Ignoring chat from untrusted sender '{sender}' (trusted={trusted_list:?}). Update config.toml if this is you."
                 );
                 return Ok(());
             }
 
-            let has_prefix = !prefix.is_empty() && content.trim_start().starts_with(&prefix);
-            if has_prefix {
-                if let Some(parsed) = parse_command(&content, &prefix, true) {
-                    match parsed {
-                        Ok(cmd) => apply_command(&bot, &state, Some(&sender), cmd, true),
-                        Err(msg) => reply(&bot, true, &msg),
-                    }
+            // In chat, commands require the prefix so normal conversation ("stop that creeper",
+            // "come on") isn't executed. Bare commands remain available from the console.
+            let require_prefix = !prefix.is_empty();
+            if let Some(parsed) = parse_command(&content, &prefix, require_prefix) {
+                match parsed {
+                    Ok(cmd) => apply_command(&bot, &state, Some(&sender), cmd, true),
+                    Err(msg) => reply(&bot, true, &msg),
                 }
-            } else if let Some(Ok(cmd)) = parse_command(&content, &prefix, false) {
-                apply_command(&bot, &state, Some(&sender), cmd, true);
             }
         }
         Event::Packet(packet) => match packet.as_ref() {
@@ -417,6 +430,7 @@ async fn handle_event(bot: Client, event: Event, state: State) -> eyre::Result<(
         }
         Event::Disconnect(reason) => {
             warn!("Disconnected: {reason:?}");
+            reset_session(&state);
         }
         Event::ConnectionFailed(err) => {
             error!("Connection failed: {err:?}");
@@ -427,11 +441,32 @@ async fn handle_event(bot: Client, event: Event, state: State) -> eyre::Result<(
     Ok(())
 }
 
-async fn run_stdin_loop(bot: Client, state: State) {
+fn active_console_bot() -> &'static Mutex<Option<Client>> {
+    static ACTIVE_BOT: OnceLock<Mutex<Option<Client>>> = OnceLock::new();
+    ACTIVE_BOT.get_or_init(|| Mutex::new(None))
+}
+
+/// Stops background tasks and clears the active job so a fresh connection starts clean.
+fn reset_session(state: &State) {
+    *active_console_bot().lock() = None;
+    let mut rt = state.0.lock();
+    for task in rt.worker_tasks.drain(..) {
+        task.abort();
+    }
+    rt.worker_started = false;
+    rt.combat_walking = false;
+    rt.stop();
+}
+
+async fn run_stdin_loop(state: State) {
     let stdin = tokio::io::stdin();
     let mut lines = BufReader::new(stdin).lines();
     info!("Console ready. Type 'help' or commands like 'follow Player', 'mine oak_log 8', 'equip'.");
     while let Ok(Some(line)) = lines.next_line().await {
+        let Some(bot) = active_console_bot().lock().clone() else {
+            println!("[cmd] Bot is not currently connected.");
+            continue;
+        };
         let prefix = state.0.lock().config.owners.command_prefix.clone();
         if let Some(parsed) = parse_command(&line, &prefix, false) {
             match parsed {
@@ -487,7 +522,13 @@ fn apply_command(
                 reply(bot, in_chat, "Could not locate owner nearby.");
             }
         }
-        BotCommand::Stay | BotCommand::Stop => {
+        BotCommand::Stay => {
+            bot.stop_pathfinding();
+            mining::stop_mining(bot);
+            state.0.lock().stop();
+            reply(bot, in_chat, "Staying put.");
+        }
+        BotCommand::Stop => {
             bot.stop_pathfinding();
             mining::stop_mining(bot);
             let should_auto_dropoff = {
@@ -552,6 +593,7 @@ fn apply_command(
                     state.0.lock().set_mode(BotMode::Build(BuildTask {
                         placements,
                         index: 0,
+                        failed: 0,
                     }));
                     reply(bot, in_chat, &format!("Building {count} block(s)."));
                 }

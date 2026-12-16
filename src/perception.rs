@@ -75,10 +75,13 @@ pub fn vital_status(bot: &Client) -> Option<VitalStatus> {
 }
 
 pub fn is_hostile_kind(kind: EntityKind) -> bool {
-    // Exclude neutral-until-provoked Enderman & ZombifiedPiglin unless explicitly desired
+    // Exclude neutral-until-provoked Enderman/Piglin/ZombifiedPiglin and Warden
     !matches!(
         kind,
-        EntityKind::Enderman | EntityKind::ZombifiedPiglin | EntityKind::Piglin
+        EntityKind::Enderman
+            | EntityKind::ZombifiedPiglin
+            | EntityKind::Piglin
+            | EntityKind::Warden
     )
 }
 
@@ -181,6 +184,7 @@ mod tests {
         assert!(is_hostile_kind(EntityKind::Zombie));
         assert!(is_hostile_kind(EntityKind::Creeper));
         assert!(!is_hostile_kind(EntityKind::Enderman));
+        assert!(!is_hostile_kind(EntityKind::Warden));
         assert!(
             threat_score(EntityKind::Creeper, 3.0) > threat_score(EntityKind::Zombie, 3.0)
         );

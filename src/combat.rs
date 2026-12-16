@@ -71,7 +71,11 @@ pub async fn engage_hostiles_once(
 
     let targets = perception::find_hostile_mobs(bot, origin, max_dist);
     let Some(target) = targets.into_iter().next() else {
-        bot.walk(WalkDirection::None);
+        // Only clear the walk direction if combat set it; otherwise this would
+        // fight the pathfinder every tick while following/mining.
+        if std::mem::take(&mut state.0.lock().combat_walking) {
+            bot.walk(WalkDirection::None);
+        }
         return false;
     };
 
@@ -93,6 +97,7 @@ pub async fn engage_hostiles_once(
         if target.distance <= 3.3 && attack_scale >= cooldown_thresh {
             bot.stop_pathfinding();
             bot.attack(target.entity);
+            state.0.lock().combat_walking = true;
             bot.walk(WalkDirection::Backward);
             let mut ticks = bot.get_tick_broadcaster();
             for _ in 0..10 {
@@ -101,17 +106,21 @@ pub async fn engage_hostiles_once(
                 }
                 let _ = ticks.recv().await;
             }
+            state.0.lock().combat_walking = false;
             bot.walk(WalkDirection::None);
         } else if target.distance < kite_dist {
             bot.stop_pathfinding();
+            state.0.lock().combat_walking = true;
             bot.walk(WalkDirection::Backward);
         } else {
+            state.0.lock().combat_walking = false;
             bot.walk(WalkDirection::None);
             bot.start_goto(RadiusGoal::new(target.position, 2.7));
         }
         return true;
     }
 
+    state.0.lock().combat_walking = false;
     bot.walk(WalkDirection::None);
     if target.distance > 2.8 {
         bot.start_goto(RadiusGoal::new(target.position, 2.4));

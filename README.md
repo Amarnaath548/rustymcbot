@@ -12,18 +12,21 @@ It can follow players, pathfind, mine resources (with tool-tier awareness), buil
 
 ## Quick Start
 
-1. Configure [config.toml](config.toml):
+1. Copy [config.example.toml](config.example.toml) to `config.toml` (`config.toml` is gitignored so your server address and runtime-saved stations stay local) and configure it:
    ```toml
    [connection]
    server = "127.0.0.1:55652"
    bot_username = "RustHelper"
    auth_mode = "offline" # or "microsoft"
    microsoft_email = ""
+   auto_reconnect = true
+   reconnect_delay_secs = 10
 
    [owners]
    trusted = ["king"] # your Minecraft username (case-insensitive)
    command_prefix = "!"
    ```
+   *(On an offline-mode server anyone can join under a trusted name, so only use offline auth locally.)*
 2. Ensure `C:\mingw64\bin` (or your MinGW-w64 `bin` folder) is in `PATH`:
    ```powershell
    $env:PATH = "C:\mingw64\bin;$env:PATH"
@@ -39,14 +42,15 @@ It can follow players, pathfind, mine resources (with tool-tier awareness), buil
 
 ## Commands
 
-Trusted players can send commands in in-game chat (prefixed with `!`, e.g. `!mine oak_log 8`) or type bare commands in the terminal console (e.g. `mine oak_log 8`).
+In-game chat commands from trusted players require the configured prefix (default `!`, e.g. `!mine oak_log 8`) so normal chat is ignored; bare commands remain available in the terminal console (e.g. `mine oak_log 8`).
 
 ### Movement
 | Command | Description |
 | :--- | :--- |
 | `!follow [me \| player]` | Follow you or a specific player (`!follow me` follows the sender) |
 | `!come` | Walk to your current position |
-| `!stay` / `!stop` | Cancel the current task/pathfinding (auto-deposits if a drop-off chest is configured) |
+| `!stay` | Stop the current task/pathfinding and stay put |
+| `!stop` | Stop the current task/pathfinding (auto-deposits task items if a drop-off chest is configured) |
 
 ### Mining & Building
 | Command | Description |
@@ -58,16 +62,16 @@ Trusted players can send commands in in-game chat (prefixed with `!`, e.g. `!min
 | `!build wall <block> [width] [height]` | Build a wall |
 | `!build floor <block> [width] [depth]` | Build a floor |
 | `!build shelter [block]` | Build a simple shelter (defaults to oak planks/cobblestone) |
-| `!build file <path.json>` | Build from a JSON blueprint `[{ "x": 0, "y": 0, "z": 0, "block": "oak_planks" }, ...]` |
+| `!build file <name.json>` | Build from a JSON blueprint inside `blueprints/` (max 4,096 blocks), e.g. `[{"x":0,"y":0,"z":0,"block":"oak_planks"}]` |
 
 ### Work Jobs
 | Command | Description |
 | :--- | :--- |
 | `!work woodcut [noreplant]` | Harvest nearby trees (replants saplings by default) |
-| `!work quarry [radius depth \| x1 y1 z1 x2 y2 z2]` | Dig out a quarry box |
+| `!work quarry [radius depth \| x1 y1 z1 x2 y2 z2]` | Dig out a quarry box (capped at 50,000 blocks) |
 | `!work farm` | Harvest mature crops and replant seeds |
 | `!work deposit` / `!deposit` | Store non-gear/collected items in the drop-off chest |
-| `!work guard [radius]` / `!guard [radius]` | Patrol and attack nearby hostiles within radius |
+| `!work guard [radius]` / `!guard [radius]` | Patrol and attack nearby hostiles within radius (clamped to `1..=64`) |
 
 ### Stations (Bed, Supply & Drop-off Chests)
 | Command | Description |

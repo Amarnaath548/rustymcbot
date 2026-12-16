@@ -13,6 +13,8 @@ use crate::{
     state::State,
 };
 
+const MAX_BLUEPRINT_BLOCKS: usize = 4096;
+
 #[derive(Debug, Deserialize)]
 pub struct BlueprintEntry {
     pub x: i32,
@@ -120,6 +122,12 @@ pub fn generate_placements(
 pub fn load_blueprint_file(path: &Path, anchor: BlockPos) -> eyre::Result<Vec<(BlockPos, BlockKind)>> {
     let text = std::fs::read_to_string(path)?;
     let entries: Vec<BlueprintEntry> = serde_json::from_str(&text)?;
+    if entries.len() > MAX_BLUEPRINT_BLOCKS {
+        eyre::bail!(
+            "Blueprint has {} blocks (max {MAX_BLUEPRINT_BLOCKS})",
+            entries.len()
+        );
+    }
     let mut out = Vec::with_capacity(entries.len());
     for entry in entries {
         let block = parse_block_kind(&entry.block).map_err(|e| eyre::eyre!(e))?;

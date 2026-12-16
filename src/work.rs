@@ -21,7 +21,7 @@ use crate::{
     building, combat,
     equipment::{self, SupplyNeed, ToolCategory},
     mining, movement, perception,
-    state::{BotMode, State, WorkJob},
+    state::{BotMode, BuildTask, State, WorkJob},
 };
 
 pub fn can_sleep_now(time_ticks: Option<u64>, is_raining: bool, is_thundering: bool) -> bool {
@@ -192,18 +192,29 @@ pub async fn run_bot_brain(bot: Client, state: State) {
                 if task.index >= task.placements.len() {
                     let mut rt = state.0.lock();
                     if rt.cancel_generation == expected_gen {
-                        finish_or_dropoff(&bot, &mut rt, "Build complete");
+                        finish_or_dropoff(&bot, &mut rt, &build_done_message(&task));
                     }
                     continue;
                 }
                 let (pos, block, item) = task.placements[task.index];
-                let _placed = building::place_block_at(&bot, &state, expected_gen, pos, block, item).await;
+                let mut placed =
+                    building::place_block_at(&bot, &state, expected_gen, pos, block, item).await;
+                if !placed && !state.is_cancelled(expected_gen) {
+                    // One retry: the block update from the first attempt may have been in flight.
+                    placed =
+                        building::place_block_at(&bot, &state, expected_gen, pos, block, item)
+                            .await;
+                }
+                if !placed && !state.is_cancelled(expected_gen) {
+                    warn!("Could not place {block:?} at {pos:?}; skipping.");
+                    task.failed += 1;
+                }
                 task.index += 1;
 
                 let mut rt = state.0.lock();
                 if rt.cancel_generation == expected_gen {
                     if task.index >= task.placements.len() {
-                        finish_or_dropoff(&bot, &mut rt, "Build complete");
+                        finish_or_dropoff(&bot, &mut rt, &build_done_message(&task));
                     } else {
                         rt.active_status = format!("build({}/{})", task.index, task.placements.len());
                         rt.mode = BotMode::Build(task);
@@ -272,12 +283,42 @@ pub async fn run_bot_brain(bot: Client, state: State) {
     }
 }
 
+fn build_done_message(task: &BuildTask) -> String {
+    if task.failed == 0 {
+        "Build complete".to_owned()
+    } else {
+        format!(
+            "Build complete; {} of {} block(s) could not be placed",
+            task.failed,
+            task.placements.len()
+        )
+    }
+}
+
+/// Handles a failed mine attempt inside a work job. Unreachable targets are
+/// remembered and skipped so the job moves on to the next one (returns true);
+/// anything else (missing tool, cancellation) ends the job (returns false).
+fn note_work_failure(
+    state: &State,
+    expected_gen: u64,
+    target: BlockPos,
+    outcome: mining::MineOutcome,
+) -> bool {
+    if outcome == mining::MineOutcome::Unreachable && !state.is_cancelled(expected_gen) {
+        warn!("Could not reach {target:?}; skipping it.");
+        state.0.lock().work_skipped.push(target);
+        return true;
+    }
+    false
+}
+
 async fn woodcut_step(bot: &Client, state: &State, expected_gen: u64, replant: bool) -> bool {
     let Ok(bot_vec) = bot.position() else {
         return false;
     };
     let center: BlockPos = bot_vec.into();
 
+    let skipped = state.0.lock().work_skipped.clone();
     let logs: Vec<BlockPos> = {
         let Ok(world) = bot.world() else {
             return false;
@@ -285,6 +326,7 @@ async fn woodcut_step(bot: &Client, state: &State, expected_gen: u64, replant: b
         let log_states = BlockStates::from(&*LOGS);
         let w = world.read();
         w.find_blocks(center, &log_states)
+            .filter(|pos| !skipped.contains(pos))
             .take(32)
             .filter(|pos| pos.center().distance_to(bot_vec) <= 40.0)
             .collect()
@@ -312,8 +354,9 @@ async fn woodcut_step(bot: &Client, state: &State, expected_gen: u64, replant: b
         false
     };
 
-    if mining::mine_block_at(bot, state, expected_gen, target).await != mining::MineOutcome::Mined {
-        return false;
+    match mining::mine_block_at(bot, state, expected_gen, target).await {
+        mining::MineOutcome::Mined => {}
+        outcome => return note_work_failure(state, expected_gen, target, outcome),
     }
 
     if replant && was_on_soil {
@@ -356,6 +399,7 @@ async fn quarry_step(
     };
 
     // Top-down layer excavation
+    let skipped = state.0.lock().work_skipped.clone();
     let mut next_block = None;
     {
         let w = world.read();
@@ -363,6 +407,9 @@ async fn quarry_step(
             for x in min.x..=max.x {
                 for z in min.z..=max.z {
                     let pos = BlockPos::new(x, y, z);
+                    if skipped.contains(&pos) {
+                        continue;
+                    }
                     if let Some(bs) = w.get_block_state(pos) {
                         let kind = bs.to_trait().as_block_kind();
                         if !mining::is_fluid_or_unbreakable(kind)
@@ -381,7 +428,10 @@ async fn quarry_step(
         return false;
     };
 
-    mining::mine_block_at(bot, state, expected_gen, target).await == mining::MineOutcome::Mined
+    match mining::mine_block_at(bot, state, expected_gen, target).await {
+        mining::MineOutcome::Mined => true,
+        outcome => note_work_failure(state, expected_gen, target, outcome),
+    }
 }
 
 fn is_mature_crop(state: BlockState) -> Option<ItemKind> {
@@ -415,6 +465,7 @@ async fn farm_step(bot: &Client, state: &State, expected_gen: u64) -> bool {
     };
     let center: BlockPos = bot_vec.into();
 
+    let skipped = state.0.lock().work_skipped.clone();
     let mature_crop = {
         let Ok(world) = bot.world() else {
             return false;
@@ -422,6 +473,7 @@ async fn farm_step(bot: &Client, state: &State, expected_gen: u64) -> bool {
         let crop_states = BlockStates::from(&*CROPS);
         let w = world.read();
         w.find_blocks(center, &crop_states)
+            .filter(|pos| !skipped.contains(pos))
             .take(64)
             .filter(|pos| pos.center().distance_to(bot_vec) <= 32.0)
             .find_map(|pos| {
@@ -435,8 +487,9 @@ async fn farm_step(bot: &Client, state: &State, expected_gen: u64) -> bool {
         return false;
     };
 
-    if mining::mine_block_at(bot, state, expected_gen, pos).await != mining::MineOutcome::Mined {
-        return false;
+    match mining::mine_block_at(bot, state, expected_gen, pos).await {
+        mining::MineOutcome::Mined => {}
+        outcome => return note_work_failure(state, expected_gen, pos, outcome),
     }
 
     if equipment::select_item_in_hotbar(bot, replant_item).await {

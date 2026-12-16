@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Component, PathBuf};
 
 use azalea::{
     BlockPos,
@@ -157,6 +157,8 @@ pub fn parse_command(
     })
 }
 
+const MAX_QUARRY_VOLUME: i64 = 50_000;
+
 fn parse_i32(arg: Option<&&str>, label: &str) -> Result<i32, String> {
     let s = arg.ok_or_else(|| format!("Missing {label}"))?;
     s.parse::<i32>()
@@ -286,8 +288,17 @@ fn parse_build(args: &[&str]) -> Result<BotCommand, String> {
             let path = args
                 .get(1)
                 .ok_or_else(|| "Usage: build file <blueprint.json>".to_owned())?;
+            // Blueprints must stay inside ./blueprints/.
+            let p = PathBuf::from(path);
+            if p.components().next().is_none()
+                || p.components().any(|c| !matches!(c, Component::Normal(_)))
+            {
+                return Err(
+                    "Blueprint must be a plain file name inside the blueprints/ folder".to_owned(),
+                );
+            }
             Ok(BotCommand::Build(BuildSpec::BlueprintFile {
-                path: PathBuf::from(path),
+                path: PathBuf::from("blueprints").join(p),
             }))
         }
         _ => Err(format!(
@@ -318,6 +329,13 @@ fn parse_work(args: &[&str]) -> Result<BotCommand, String> {
                 let x2 = parse_i32(args.get(4), "x2")?;
                 let y2 = parse_i32(args.get(5), "y2")?;
                 let z2 = parse_i32(args.get(6), "z2")?;
+                let span = |a: i32, b: i32| (i64::from(a) - i64::from(b)).abs() + 1;
+                let volume = span(x1, x2) * span(y1, y2) * span(z1, z2);
+                if volume > MAX_QUARRY_VOLUME {
+                    return Err(format!(
+                        "Quarry box too large ({volume} blocks, max {MAX_QUARRY_VOLUME})"
+                    ));
+                }
                 let min = BlockPos::new(x1.min(x2), y1.min(y2), z1.min(z2));
                 let max = BlockPos::new(x1.max(x2), y1.max(y2), z1.max(z2));
                 Ok(BotCommand::Work(WorkSpec::QuarryBox { min, max }))
@@ -359,7 +377,13 @@ fn parse_fight(args: &[&str]) -> Result<BotCommand, String> {
 fn parse_guard(args: &[&str]) -> Result<BotCommand, String> {
     let radius = args
         .first()
-        .map(|s| s.parse::<f64>().map_err(|_| format!("Invalid radius '{s}'")))
+        .map(|s| {
+            s.parse::<f64>()
+                .ok()
+                .filter(|r| r.is_finite())
+                .map(|r| r.clamp(1.0, 64.0))
+                .ok_or_else(|| format!("Invalid radius '{s}'"))
+        })
         .transpose()?;
     Ok(BotCommand::Work(WorkSpec::Guard { radius }))
 }
@@ -475,6 +499,41 @@ mod tests {
         assert_eq!(
             parse_command("!savelog", "!", true),
             Some(Ok(BotCommand::Logs))
+        );
+    }
+
+    #[test]
+    fn rejects_unsafe_or_oversized_arguments() {
+        // Chat commands need the prefix when one is configured.
+        assert_eq!(parse_command("stop that creeper", "!", true), None);
+
+        // Guard radius is clamped; non-finite values are rejected.
+        assert_eq!(
+            parse_command("!guard 500", "!", true),
+            Some(Ok(BotCommand::Work(WorkSpec::Guard { radius: Some(64.0) })))
+        );
+        assert!(matches!(parse_command("!guard nan", "!", true), Some(Err(_))));
+
+        // Quarry boxes are capped.
+        assert!(matches!(
+            parse_command("!work quarry 0 0 0 1000 1000 1000", "!", true),
+            Some(Err(_))
+        ));
+
+        // Blueprints are confined to ./blueprints/.
+        assert!(matches!(
+            parse_command("!build file ../secret.json", "!", true),
+            Some(Err(_))
+        ));
+        assert!(matches!(
+            parse_command("!build file /etc/passwd", "!", true),
+            Some(Err(_))
+        ));
+        assert_eq!(
+            parse_command("!build file house.json", "!", true),
+            Some(Ok(BotCommand::Build(BuildSpec::BlueprintFile {
+                path: PathBuf::from("blueprints").join("house.json"),
+            })))
         );
     }
 }

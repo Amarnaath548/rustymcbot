@@ -15,3 +15,8 @@ azalea-auth-cache*
 # OS / editor noise
 .DS_Store
 Thumbs.db
+
+# Local bot config and blueprints (rewritten at runtime; copy from config.example.toml)
+/config.toml
+/blueprints/
+

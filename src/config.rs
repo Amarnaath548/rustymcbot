@@ -22,6 +22,8 @@ pub struct ConnectionConfig {
     pub bot_username: String,
     pub auth_mode: AuthMode,
     pub microsoft_email: String,
+    pub auto_reconnect: bool,
+    pub reconnect_delay_secs: u64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
@@ -78,6 +80,8 @@ impl Default for ConnectionConfig {
             bot_username: "RustHelper".to_owned(),
             auth_mode: AuthMode::Offline,
             microsoft_email: String::new(),
+            auto_reconnect: true,
+            reconnect_delay_secs: 10,
         }
     }
 }
@@ -171,8 +175,12 @@ impl BotConfig {
     pub fn save(&self, path: &Path) -> eyre::Result<()> {
         let serialized = toml::to_string_pretty(self)
             .wrap_err("Failed to serialize BotConfig to TOML")?;
-        std::fs::write(path, serialized)
-            .wrap_err_with(|| format!("Failed to write {}", path.display()))?;
+        // Write to a temp file then rename so a crash can't leave a truncated config.
+        let tmp = path.with_extension("toml.tmp");
+        std::fs::write(&tmp, serialized)
+            .wrap_err_with(|| format!("Failed to write {}", tmp.display()))?;
+        std::fs::rename(&tmp, path)
+            .wrap_err_with(|| format!("Failed to replace {}", path.display()))?;
         Ok(())
     }
 

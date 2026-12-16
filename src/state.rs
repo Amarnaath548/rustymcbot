@@ -21,6 +21,7 @@ pub struct MineTask {
 pub struct BuildTask {
     pub placements: Vec<(BlockPos, BlockKind, ItemKind)>,
     pub index: usize,
+    pub failed: usize,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -79,6 +80,12 @@ pub struct BotRuntime {
     pub active_status: String,
     pub force_equip_requested: bool,
     pub force_eat_requested: bool,
+    /// Positions a work job (woodcut/quarry/farm) gave up on; cleared on every mode change.
+    pub work_skipped: Vec<BlockPos>,
+    /// True while combat code is holding a manual walk direction (e.g. creeper kiting).
+    pub combat_walking: bool,
+    /// Background tasks spawned on Spawn; aborted on disconnect.
+    pub worker_tasks: Vec<tokio::task::JoinHandle<()>>,
 }
 
 impl BotRuntime {
@@ -111,6 +118,9 @@ impl BotRuntime {
             active_status: "initializing".to_owned(),
             force_equip_requested: false,
             force_eat_requested: false,
+            work_skipped: Vec::new(),
+            combat_walking: false,
+            worker_tasks: Vec::new(),
         }
     }
 
@@ -123,6 +133,7 @@ impl BotRuntime {
         self.active_status = mode.label();
         self.mode = mode;
         self.restocked_for_gen = None;
+        self.work_skipped.clear();
         self.cancel_generation
     }
 
