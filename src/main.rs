@@ -7,12 +7,13 @@ mod mining;
 mod movement;
 mod perception;
 mod pickup;
+mod setup;
 mod state;
 mod work;
 
 use std::{
     fs::{File, OpenOptions},
-    io::{self, Write},
+    io::{self, IsTerminal, Write},
     path::Path,
     sync::{Arc, OnceLock},
     time::Duration,
@@ -155,10 +156,27 @@ fn init_logging(config: &BotConfig) -> Option<String> {
     log_path_str
 }
 
+/// Loads `config.toml`, or walks a first-time user through creating it when it is
+/// missing and we are attached to a terminal. Non-interactive runs fall back to defaults.
+fn load_or_first_run(path: &Path) -> eyre::Result<BotConfig> {
+    if !path.exists() && io::stdin().is_terminal() {
+        let cfg = setup::run_interactive()?;
+        match cfg.save(path) {
+            Ok(()) => println!("\nSaved settings to {}.\n", path.display()),
+            Err(err) => eprintln!(
+                "\nCould not save {}: {err:?}\nContinuing with these settings for this run.\n",
+                path.display()
+            ),
+        }
+        return Ok(cfg);
+    }
+    BotConfig::load_or_default(path)
+}
+
 #[tokio::main]
 async fn main() -> AppExit {
     let cfg_path = Path::new(CONFIG_PATH);
-    let config = match BotConfig::load_or_default(cfg_path) {
+    let config = match load_or_first_run(cfg_path) {
         Ok(cfg) => cfg,
         Err(err) => {
             eprintln!("Failed to load config.toml: {err:?}");

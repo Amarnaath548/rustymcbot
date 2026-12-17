@@ -12,7 +12,7 @@ It can follow players, pathfind, mine resources (with tool-tier awareness), buil
 
 ## Quick Start
 
-1. Copy [config.example.toml](config.example.toml) to `config.toml` (`config.toml` is gitignored so your server address and runtime-saved stations stay local) and configure it:
+1. **First run:** just start the bot. If `config.toml` is missing it asks a few questions (server, bot name, login mode, who may command it, prefix) and writes the file for you. To set things up by hand instead, copy [config.example.toml](config.example.toml) to `config.toml` (`config.toml` is gitignored so your server address and runtime-saved stations stay local) and configure it:
    ```toml
    [connection]
    server = "127.0.0.1:25565"
