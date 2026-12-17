@@ -925,15 +925,22 @@ pub(crate) fn apply_command(
             QueueAction::Add(sub) => {
                 let res = state.0.lock().enqueue_command((*sub).clone());
                 match res {
-                    Ok(len) => reply(
-                        bot,
-                        in_chat,
-                        &format!(
-                            "Queued ({len}/{}): {}",
-                            state::MAX_COMMAND_QUEUE_LEN,
-                            sub.summary()
-                        ),
-                    ),
+                    Ok(len) => {
+                        let note = if sub.never_finishes() {
+                            " (never ends; later entries wait for !queue skip)"
+                        } else {
+                            ""
+                        };
+                        reply(
+                            bot,
+                            in_chat,
+                            &format!(
+                                "Queued ({len}/{}): {}{note}",
+                                state::MAX_COMMAND_QUEUE_LEN,
+                                sub.summary()
+                            ),
+                        );
+                    }
                     Err(err) => reply(bot, in_chat, &err),
                 }
             }

@@ -81,6 +81,49 @@ pub fn fallback_flee_destination(bot_pos: Vec3, threat_pos: Vec3, distance: f64)
     }
 }
 
+/// Pure decision: should the bot swing at an adjacent hostile without moving?
+/// Creepers are excluded (attacking them point-blank risks an explosion).
+pub fn should_defend_in_place(
+    distance: f64,
+    is_creeper: bool,
+    attack_scale: f32,
+    cooldown_thresh: f32,
+) -> bool {
+    !is_creeper && distance <= 3.3 && attack_scale >= cooldown_thresh
+}
+
+/// Swings at the nearest adjacent hostile without pathing. Used while paused or
+/// waiting out a retreat so the bot is never completely defenseless.
+/// Returns `true` if it attacked.
+pub fn defend_in_place(bot: &Client, state: &State) -> bool {
+    let cooldown_thresh = state.0.lock().config.behavior.attack_cooldown_threshold;
+    let Ok(pos) = bot.position() else {
+        return false;
+    };
+    let Some(target) = perception::find_hostile_mobs(bot, pos, 3.5)
+        .into_iter()
+        .find(|t| !t.is_creeper)
+    else {
+        return false;
+    };
+    let attack_scale = bot
+        .component::<AttackStrengthScale>()
+        .map(|s| **s)
+        .unwrap_or(1.0);
+    if !should_defend_in_place(
+        target.distance,
+        target.is_creeper,
+        attack_scale,
+        cooldown_thresh,
+    ) {
+        return false;
+    }
+    equipment::select_best_weapon(bot);
+    bot.look_at(target.eye_position);
+    bot.attack(target.entity);
+    true
+}
+
 async fn eat_if_hungry(bot: &Client, state: &State, expected_gen: u64) -> bool {
     if !equipment::has_food_in_inventory(bot) {
         return false;
@@ -145,8 +188,12 @@ pub async fn retreat_to_safety(
                 .map(|h| fallback_flee_destination(bot_pos, h.position, 16.0))
         });
 
+    // Announce once per retreat; the flag is cleared on recovery or when a new job starts.
+    let first_entry = !std::mem::replace(&mut state.0.lock().retreating, true);
     tracing::warn!("Health low; retreating toward safe target {target:?}.");
-    bot.chat("Health low! Retreating to safety.");
+    if first_entry {
+        bot.chat("Health low! Retreating to safety.");
+    }
 
     if let Some(dest) = target {
         let reached =
@@ -162,8 +209,11 @@ pub async fn retreat_to_safety(
         if state.is_paused_or_cancelled(expected_gen) {
             return false;
         }
+        // Fight back if something reaches us while we recover.
+        defend_in_place(bot, state);
         if let Some(vitals) = perception::vital_status(bot) {
             if should_resume_after_retreat(vitals.health, recover_health) {
+                state.0.lock().retreating = false;
                 return true;
             }
             if vitals.food < 20 && equipment::has_food_in_inventory(bot) {
@@ -182,8 +232,12 @@ pub async fn retreat_to_safety(
         }
     }
 
-    perception::vital_status(bot)
-        .is_some_and(|v| should_resume_after_retreat(v.health, recover_health))
+    let recovered = perception::vital_status(bot)
+        .is_some_and(|v| should_resume_after_retreat(v.health, recover_health));
+    if recovered {
+        state.0.lock().retreating = false;
+    }
+    recovered
 }
 
 pub async fn maybe_eat(bot: &Client, state: &State, expected_gen: u64, force: bool) -> bool {
@@ -377,6 +431,14 @@ mod tests {
         assert!(!should_retreat(12.5, true, false, 0.5, &custom));
         assert!(!should_resume_after_retreat(16.0, custom.recover_health));
         assert!(should_resume_after_retreat(18.0, custom.recover_health));
+    }
+
+    #[test]
+    fn defend_in_place_skips_creepers_far_targets_and_cooldown() {
+        assert!(should_defend_in_place(2.0, false, 1.0, 0.95));
+        assert!(!should_defend_in_place(2.0, true, 1.0, 0.95));
+        assert!(!should_defend_in_place(4.0, false, 1.0, 0.95));
+        assert!(!should_defend_in_place(2.0, false, 0.5, 0.95));
     }
 
     #[test]

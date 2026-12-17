@@ -120,6 +120,16 @@ pub enum BotCommand {
 }
 
 impl BotCommand {
+    /// Commands that keep running until stopped; anything queued behind them waits.
+    pub fn never_finishes(&self) -> bool {
+        matches!(
+            self,
+            BotCommand::Follow { .. }
+                | BotCommand::Fight(FightSetting::Hunt)
+                | BotCommand::Work(WorkSpec::Guard { .. })
+        )
+    }
+
     pub fn summary(&self) -> String {
         match self {
             BotCommand::Follow { target: Some(t) } => format!("follow {t}"),

@@ -87,7 +87,8 @@ pub async fn run_bot_brain(bot: Client, state: State) {
             }
             let feq = std::mem::take(&mut rt.force_equip_requested);
             let fea = std::mem::take(&mut rt.force_eat_requested);
-            let sreq = std::mem::take(&mut rt.sleep_requested);
+            // Keep a sleep request queued while paused instead of dropping it.
+            let sreq = !rt.paused && std::mem::take(&mut rt.sleep_requested);
             let can_sleep = can_sleep_now(rt.world_time_ticks, rt.is_raining, rt.is_thundering);
             let do_restock = !rt.paused
                 && rt.config.stations.auto_restock
@@ -123,6 +124,10 @@ pub async fn run_bot_brain(bot: Client, state: State) {
         }
 
         if paused {
+            // Frozen, but not helpless: swing at anything that reaches us.
+            if self_defense {
+                combat::defend_in_place(&bot, &state);
+            }
             tokio::time::sleep(Duration::from_millis(1)).await;
             continue;
         }

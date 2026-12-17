@@ -114,6 +114,8 @@ pub struct BotRuntime {
     pub tick_counter: u64,
     pub last_pickup_tick: u64,
     pub breaks_since_pickup: usize,
+    /// True while a low-health retreat is in progress (suppresses repeated chat spam).
+    pub retreating: bool,
 }
 
 impl BotRuntime {
@@ -159,6 +161,7 @@ impl BotRuntime {
             tick_counter: 0,
             last_pickup_tick: 0,
             breaks_since_pickup: 0,
+            retreating: false,
         }
     }
 
@@ -182,6 +185,7 @@ impl BotRuntime {
         self.paused = false;
         self.suppress_queue_after_finish = false;
         self.breaks_since_pickup = 0;
+        self.retreating = false;
         self.reset_job_summary();
         self.cancel_generation
     }
@@ -276,7 +280,7 @@ impl State {
         self.0.lock().cancel_generation != expected_gen
     }
 
-    #[allow(dead_code)] // Ready for Wave 2 async checks in movement/mining/pickup/combat.
+    #[allow(dead_code)] // Only used by tests; kept as a convenience accessor.
     pub fn is_paused(&self) -> bool {
         self.0.lock().paused
     }

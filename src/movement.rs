@@ -101,6 +101,23 @@ pub fn is_target_safe(bot: &Client, pos: BlockPos) -> bool {
     )
 }
 
+/// Ticks without meaningful progress before a goto gives up (15 seconds).
+const GOTO_STALL_TICKS: u32 = 300;
+/// Minimum distance (blocks) the bot must move to count as progress.
+const GOTO_PROGRESS_BLOCKS: f64 = 1.0;
+
+/// Tracks progress toward a goal. Returns the updated stalled-tick count: it resets
+/// (and the anchor moves) once the bot is `GOTO_PROGRESS_BLOCKS` away from the anchor.
+fn next_stall_count(anchor: &mut Option<Vec3>, pos: Vec3, stalled: u32) -> u32 {
+    match *anchor {
+        Some(a) if a.distance_to(pos) < GOTO_PROGRESS_BLOCKS => stalled + 1,
+        _ => {
+            *anchor = Some(pos);
+            0
+        }
+    }
+}
+
 pub async fn goto_goal_cancellable(
     bot: &Client,
     state: &State,
@@ -127,11 +144,23 @@ pub async fn goto_goal_with_opts_cancellable(
         return false;
     }
     let mut ticks = bot.get_tick_broadcaster();
+    let mut anchor: Option<Vec3> = None;
+    let mut stalled = 0u32;
     while !bot.is_goto_target_reached() {
         if state.is_paused_or_cancelled(expected_gen) {
             bot.stop_pathfinding();
             crate::mining::stop_mining(bot);
             return false;
+        }
+        // Give up if the bot makes no progress (unreachable target, stuck pathing)
+        // so callers can report failure or move on instead of hanging forever.
+        if let Ok(pos) = bot.position() {
+            stalled = next_stall_count(&mut anchor, pos, stalled);
+            if stalled >= GOTO_STALL_TICKS {
+                tracing::debug!("Goto made no progress for {GOTO_STALL_TICKS} ticks; giving up.");
+                bot.stop_pathfinding();
+                return false;
+            }
         }
         match ticks.recv().await {
             Ok(()) | Err(RecvError::Lagged(_)) => {}
@@ -264,5 +293,32 @@ mod tests {
             |p| flat_world_lookup(&water_drop, p),
             higher_pos
         ));
+    }
+}
+
+#[cfg(test)]
+mod stall_tests {
+    use super::*;
+
+    #[test]
+    fn stall_counter_resets_on_progress() {
+        let mut anchor = None;
+        assert_eq!(
+            next_stall_count(&mut anchor, Vec3::new(0.0, 64.0, 0.0), 5),
+            0
+        );
+        assert_eq!(
+            next_stall_count(&mut anchor, Vec3::new(0.2, 64.0, 0.0), 0),
+            1
+        );
+        assert_eq!(
+            next_stall_count(&mut anchor, Vec3::new(0.4, 64.0, 0.0), 1),
+            2
+        );
+        assert_eq!(
+            next_stall_count(&mut anchor, Vec3::new(3.0, 64.0, 0.0), 9),
+            0
+        );
+        assert_eq!(anchor, Some(Vec3::new(3.0, 64.0, 0.0)));
     }
 }
