@@ -455,7 +455,12 @@ async fn handle_event(bot: Client, event: Event, state: State) -> eyre::Result<(
                 let brain_task = tokio::spawn(async move {
                     work::run_bot_brain(brain_bot, brain_state).await;
                 });
-                state.0.lock().worker_tasks.push(brain_task);
+                let watchdog_task = diagnostics::spawn_watchdog(bot.clone(), state.clone());
+                {
+                    let mut rt = state.0.lock();
+                    rt.worker_tasks.push(brain_task);
+                    rt.worker_tasks.push(watchdog_task);
+                }
             }
         }
         Event::Chat(packet) => {

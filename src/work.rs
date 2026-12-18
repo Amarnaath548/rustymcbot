@@ -595,8 +595,7 @@ async fn move_to_stand_base(
     expected_gen: u64,
     stand_base: BlockPos,
 ) -> bool {
-    if !movement::goto_goal_cancellable(bot, state, expected_gen, BlockPosGoal(stand_base)).await
-    {
+    if !movement::goto_goal_cancellable(bot, state, expected_gen, BlockPosGoal(stand_base)).await {
         if state.is_paused_or_cancelled(expected_gen) {
             return false;
         }
@@ -736,9 +735,7 @@ async fn jump_and_place_dirt(
             bot.block_interact(support_pos);
             placed_sent = true;
         }
-        if placed_sent
-            && block_kind_at(bot, target).is_some_and(|k| !building::is_replaceable(k))
-        {
+        if placed_sent && block_kind_at(bot, target).is_some_and(|k| !building::is_replaceable(k)) {
             wait_until_on_ground(bot, state, expected_gen, 8).await;
             return true;
         }
@@ -885,7 +882,9 @@ async fn fell_column(
 
         let pillar_len = state.0.lock().woodcut_pillar.len();
         if pillar_len >= MAX_WOODCUT_CLIMB_BLOCKS {
-            warn!("Reached max woodcut climb height ({MAX_WOODCUT_CLIMB_BLOCKS}); skipping upper logs.");
+            warn!(
+                "Reached max woodcut climb height ({MAX_WOODCUT_CLIMB_BLOCKS}); skipping upper logs."
+            );
             mark_column_logs_skipped(state, &remaining, stand_base.x, stand_base.z);
             return Ok(());
         }

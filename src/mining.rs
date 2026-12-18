@@ -299,8 +299,7 @@ async fn mine_block_at_impl(
     let Some(block_state) = world.read().get_block_state(pos) else {
         return MineOutcome::Unreachable;
     };
-    if !use_fist
-        && let Err(hint) = equipment::ensure_correct_tool_in_hotbar(bot, block_state).await
+    if !use_fist && let Err(hint) = equipment::ensure_correct_tool_in_hotbar(bot, block_state).await
     {
         return MineOutcome::BlockedNeedsTool(hint);
     }
