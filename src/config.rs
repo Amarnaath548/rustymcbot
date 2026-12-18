@@ -59,6 +59,8 @@ pub struct BehaviorConfig {
     pub attack_cooldown_threshold: f32,
     pub pickup_radius: f64,
     pub auto_pickup: bool,
+    /// Woodcutting only fells natural trees (skips logs that belong to buildings).
+    pub woodcut_natural_only: bool,
     pub retreat_health: f32,
     pub recover_health: f32,
 }
@@ -118,6 +120,7 @@ impl Default for BehaviorConfig {
             attack_cooldown_threshold: 0.95,
             pickup_radius: DEFAULT_PICKUP_RADIUS,
             auto_pickup: true,
+            woodcut_natural_only: true,
             retreat_health: 8.0,
             recover_health: 16.0,
         }

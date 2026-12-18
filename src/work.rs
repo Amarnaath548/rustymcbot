@@ -23,6 +23,7 @@ use crate::{
     equipment::{self, SupplyNeed, ToolCategory},
     mining, movement, perception, pickup,
     state::{BotMode, BuildTask, State, WorkJob},
+    trees,
 };
 
 pub fn can_sleep_now(time_ticks: Option<u64>, is_raining: bool, is_thundering: bool) -> bool {
@@ -488,23 +489,34 @@ async fn woodcut_step(bot: &Client, state: &State, expected_gen: u64, replant: b
     };
     let center: BlockPos = bot_vec.into();
 
-    let skipped = state.0.lock().work_skipped.clone();
+    let (skipped, natural_only) = {
+        let rt = state.0.lock();
+        (
+            rt.work_skipped.clone(),
+            rt.config.behavior.woodcut_natural_only,
+        )
+    };
     let logs: Vec<BlockPos> = {
         let Ok(world) = bot.world() else {
             return false;
         };
         let log_states = BlockStates::from(&*LOGS);
         let w = world.read();
+        let get = |p: BlockPos| w.get_block_state(p).map(|s| s.to_trait().as_block_kind());
         w.find_blocks(center, &log_states)
             .filter(|pos| !skipped.contains(pos))
-            .take(32)
+            .take(256)
             .filter(|pos| pos.center().distance_to(bot_vec) <= 40.0)
+            .filter(|&pos| !natural_only || trees::is_natural_tree_log(get, pos))
+            .take(32)
             .collect()
     };
 
+    // Tree mode: upper trunk logs hang over air once the lower ones are cut, which the
+    // normal fall-drop rule would reject, leaving trees half cut.
     let Some(target) = logs
         .into_iter()
-        .find(|&pos| mining::is_safe_to_mine(bot, pos))
+        .find(|&pos| mining::is_safe_to_mine_mode(bot, pos, true))
     else {
         if state.0.lock().job_blocks_mined > 0 {
             pickup::maybe_auto_pickup_after_break(bot, state, expected_gen, bot_vec, true).await;
@@ -530,7 +542,7 @@ async fn woodcut_step(bot: &Client, state: &State, expected_gen: u64, replant: b
         false
     };
 
-    match mining::mine_block_at(bot, state, expected_gen, target).await {
+    match mining::mine_block_at_mode(bot, state, expected_gen, target, true).await {
         mining::MineOutcome::Mined => {
             state.0.lock().job_blocks_mined += 1;
         }
@@ -555,7 +567,15 @@ async fn woodcut_step(bot: &Client, state: &State, expected_gen: u64, replant: b
         }
     }
 
-    pickup::maybe_auto_pickup_after_break(bot, state, expected_gen, target.center(), false).await;
+    // Logs fall to the ground and the normal throttle can leave them lying there, so force
+    // a sweep every few logs.
+    let force = state.0.lock().job_blocks_mined % 3 == 0;
+    let got =
+        pickup::maybe_auto_pickup_after_break(bot, state, expected_gen, target.center(), force)
+            .await;
+    if force {
+        info!("Woodcut pickup sweep collected {got} item(s)");
+    }
 
     true
 }

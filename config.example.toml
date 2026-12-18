@@ -27,6 +27,8 @@ attack_cooldown_threshold = 0.95
 # Radius (clamped to 1.0..=24.0) to collect nearby dropped items
 pickup_radius = 8.0
 auto_pickup = true
+# Woodcutting skips logs that belong to buildings (villages, houses)
+woodcut_natural_only = true
 # Health thresholds for combat retreat and recovery
 retreat_health = 8.0
 recover_health = 16.0

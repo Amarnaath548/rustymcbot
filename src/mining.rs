@@ -92,6 +92,19 @@ pub fn is_safe_to_mine_at(
     bot_block: Option<BlockPos>,
     pos: BlockPos,
 ) -> bool {
+    is_safe_to_mine_with(get_block, bot_block, pos, false)
+}
+
+/// Same as [`is_safe_to_mine_at`], but with `tree_mode` the "target sits over a fall drop"
+/// rules are skipped. A trunk log naturally has air below it once the lower logs are cut,
+/// and the bot stands on the ground, so those rules would wrongly reject the upper logs.
+/// Lava, water and cave-in checks still apply.
+pub fn is_safe_to_mine_with(
+    get_block: impl Fn(BlockPos) -> Option<BlockKind>,
+    bot_block: Option<BlockPos>,
+    pos: BlockPos,
+    tree_mode: bool,
+) -> bool {
     let Some(kind) = get_block(pos) else {
         return false;
     };
@@ -122,7 +135,11 @@ pub fn is_safe_to_mine_at(
     }
 
     // Reject targets adjacent to lava or over/next to > 3-block fall drops
-    if !movement::is_target_safe_at(&get_block, pos) {
+    if tree_mode {
+        if movement::is_adjacent_to_lava(&get_block, pos) {
+            return false;
+        }
+    } else if !movement::is_target_safe_at(&get_block, pos) {
         return false;
     }
 
@@ -134,7 +151,8 @@ pub fn is_safe_to_mine_at(
     }
 
     // Prevent breaking a walkable block that exposes a > 3-block pit from an adjacent ledge
-    if get_block(pos.up(1)).is_some_and(movement::is_empty_for_fall)
+    if !tree_mode
+        && get_block(pos.up(1)).is_some_and(movement::is_empty_for_fall)
         && movement::air_column_depth_below(&get_block, pos, 3) >= 3
         && [pos.north(1), pos.south(1), pos.east(1), pos.west(1)]
             .into_iter()
@@ -147,15 +165,20 @@ pub fn is_safe_to_mine_at(
 }
 
 pub fn is_safe_to_mine(bot: &Client, pos: BlockPos) -> bool {
+    is_safe_to_mine_mode(bot, pos, false)
+}
+
+pub fn is_safe_to_mine_mode(bot: &Client, pos: BlockPos, tree_mode: bool) -> bool {
     let Ok(world) = bot.world() else {
         return false;
     };
     let bot_block = bot.position().ok().map(BlockPos::from);
     let w = world.read();
-    is_safe_to_mine_at(
+    is_safe_to_mine_with(
         |p| w.get_block_state(p).map(|s| s.to_trait().as_block_kind()),
         bot_block,
         pos,
+        tree_mode,
     )
 }
 
@@ -224,10 +247,21 @@ pub async fn mine_block_at(
     expected_gen: u64,
     pos: BlockPos,
 ) -> MineOutcome {
+    mine_block_at_mode(bot, state, expected_gen, pos, false).await
+}
+
+/// `tree_mode` relaxes the fall-drop safety rules (see [`is_safe_to_mine_with`]).
+pub async fn mine_block_at_mode(
+    bot: &Client,
+    state: &State,
+    expected_gen: u64,
+    pos: BlockPos,
+    tree_mode: bool,
+) -> MineOutcome {
     if state.is_paused_or_cancelled(expected_gen) {
         return MineOutcome::SkippedOrCancelled;
     }
-    if !is_safe_to_mine(bot, pos) {
+    if !is_safe_to_mine_mode(bot, pos, tree_mode) {
         return MineOutcome::Unreachable;
     }
 
@@ -293,7 +327,7 @@ pub async fn mine_block_at(
         return MineOutcome::Unreachable;
     }
 
-    if !is_safe_to_mine(bot, pos) {
+    if !is_safe_to_mine_mode(bot, pos, tree_mode) {
         return MineOutcome::Unreachable;
     }
 
@@ -528,6 +562,33 @@ mod tests {
         } else {
             Some(BlockKind::Air)
         }
+    }
+
+    #[test]
+    fn tree_mode_allows_upper_trunk_logs_over_air() {
+        // Ground at y=63; trunk logs at y=64..=69 with the lower ones already cut.
+        let mut world = HashMap::new();
+        for y in 68..=69 {
+            world.insert(BlockPos::new(0, y, 0), BlockKind::OakLog);
+        }
+        let pos = BlockPos::new(0, 68, 0);
+        let get = |p| lookup_with_floor(&world, 63, p);
+        let bot = Some(BlockPos::new(2, 64, 0));
+
+        // Normal rules treat it as a fall-drop hazard (4 air blocks below).
+        assert!(!is_safe_to_mine_with(get, bot, pos, false));
+        // Tree mode accepts it.
+        assert!(is_safe_to_mine_with(get, bot, pos, true));
+
+        // Lava next to a log still blocks it in tree mode.
+        let mut lava = world.clone();
+        lava.insert(pos.east(1), BlockKind::Lava);
+        assert!(!is_safe_to_mine_with(
+            |p| lookup_with_floor(&lava, 63, p),
+            bot,
+            pos,
+            true
+        ));
     }
 
     #[test]

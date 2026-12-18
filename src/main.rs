@@ -11,6 +11,7 @@ mod perception;
 mod pickup;
 mod setup;
 mod state;
+mod trees;
 mod work;
 
 use std::{
