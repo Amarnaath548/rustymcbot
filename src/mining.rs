@@ -87,17 +87,8 @@ pub fn is_gravity_hazard_block(kind: BlockKind) -> bool {
     )
 }
 
-#[cfg(test)]
-pub fn is_safe_to_mine_at(
-    get_block: impl Fn(BlockPos) -> Option<BlockKind>,
-    bot_block: Option<BlockPos>,
-    pos: BlockPos,
-) -> bool {
-    is_safe_to_mine_with(get_block, bot_block, pos, false)
-}
-
-/// Same as [`is_safe_to_mine_at`], but with `tree_mode` the "target sits over a fall drop"
-/// rules are skipped. A trunk log naturally has air below it once the lower logs are cut,
+/// Checks whether `pos` is safe to mine. With `tree_mode`, the "target sits over a fall drop"
+/// rules are skipped: a trunk log naturally has air below it once the lower logs are cut,
 /// and the bot stands on the ground, so those rules would wrongly reject the upper logs.
 /// Lava, water and cave-in checks still apply.
 pub fn is_safe_to_mine_with(
@@ -641,28 +632,31 @@ mod tests {
         world.insert(pos, BlockKind::IronOre);
 
         // Safe iron ore on stone floor
-        assert!(is_safe_to_mine_at(
+        assert!(is_safe_to_mine_with(
             |p| lookup_with_floor(&world, 63, p),
             Some(BlockPos::new(2, 64, 0)),
-            pos
+            pos,
+            false
         ));
 
         // Adjacent lava -> unsafe
         let mut lava = world.clone();
         lava.insert(pos.north(1), BlockKind::Lava);
-        assert!(!is_safe_to_mine_at(
+        assert!(!is_safe_to_mine_with(
             |p| lookup_with_floor(&lava, 63, p),
             None,
-            pos
+            pos,
+            false
         ));
 
         // Adjacent water -> unsafe
         let mut water = world.clone();
         water.insert(pos.west(1), BlockKind::Water);
-        assert!(!is_safe_to_mine_at(
+        assert!(!is_safe_to_mine_with(
             |p| lookup_with_floor(&water, 63, p),
             None,
-            pos
+            pos,
+            false
         ));
 
         // Cave-in hazards directly above -> unsafe
@@ -677,7 +671,7 @@ mod tests {
             let mut cave_in = world.clone();
             cave_in.insert(pos.up(1), hazard);
             assert!(
-                !is_safe_to_mine_at(|p| lookup_with_floor(&cave_in, 63, p), None, pos),
+                !is_safe_to_mine_with(|p| lookup_with_floor(&cave_in, 63, p), None, pos, false),
                 "expected cave-in rejection for {hazard:?}"
             );
         }
@@ -686,10 +680,11 @@ mod tests {
         let mut under_feet = HashMap::new();
         under_feet.insert(pos, BlockKind::Stone);
         under_feet.insert(pos.down(1), BlockKind::Air);
-        assert!(!is_safe_to_mine_at(
+        assert!(!is_safe_to_mine_with(
             |p| lookup_with_floor(&under_feet, 62, p),
             Some(pos.up(1)),
-            pos
+            pos,
+            false
         ));
 
         // Breaking floor with 3 air blocks below next to solid ledge exposes a 4-block drop -> unsafe
@@ -699,20 +694,22 @@ mod tests {
         for dy in 1..=3 {
             pit_floor.insert(pos.down(dy), BlockKind::Air);
         }
-        assert!(!is_safe_to_mine_at(
+        assert!(!is_safe_to_mine_with(
             |p| lookup_with_floor(&pit_floor, 60, p),
             Some(pos.east(1).up(1)),
-            pos
+            pos,
+            false
         ));
 
         // Block over a 4-block air column -> unsafe
         let mut chasm_block = HashMap::new();
         let high = BlockPos::new(0, 68, 0);
         chasm_block.insert(high, BlockKind::Stone);
-        assert!(!is_safe_to_mine_at(
+        assert!(!is_safe_to_mine_with(
             |p| lookup_with_floor(&chasm_block, 63, p),
             None,
-            high
+            high,
+            false
         ));
     }
 }
