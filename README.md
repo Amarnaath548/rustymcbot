@@ -121,3 +121,8 @@ In-game chat commands from trusted players require the configured prefix (defaul
 
 - **`offline` auth mode trusts usernames only**: When `auth_mode = "offline"` is set in `config.toml`, player identity is not cryptographically verified and `[owners].trusted` is matched by username only (case-insensitively). On a public or untrusted server, anyone could join under a trusted username and control the bot.
 - **Use `offline` mode only in trusted environments**: Only run `offline` mode on `localhost`, a private trusted LAN, or behind a whitelist / authentication proxy. For public or untrusted servers, use `auth_mode = "microsoft"`.
+
+## Troubleshooting
+
+- **Why did the bot stop?** The log in `logs/` records the reason: a `Disconnected:` line for server kicks, `PANIC in thread ...` (with location and backtrace) for crashes, and `Ctrl+C received; shutting down.` when you stop it yourself.
+- **Bot vanished while the window was open?** On Windows, clicking inside the console used to pause the program (Quick Edit mode), so the server timed the bot out. The bot now turns Quick Edit off at startup.

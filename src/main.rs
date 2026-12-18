@@ -2,6 +2,8 @@ mod building;
 mod combat;
 mod commands;
 mod config;
+mod console;
+mod diagnostics;
 mod equipment;
 mod mining;
 mod movement;
@@ -92,39 +94,6 @@ use crate::{
 
 const CONFIG_PATH: &str = "config.toml";
 const STDOUT_LOG_QUEUE_CAPACITY: usize = 1024;
-
-/// Disables Windows Console Host QuickEdit mode on stdin so clicking inside a
-/// PowerShell/CMD window does not pause stdout and starve the bot's event loop.
-#[cfg(windows)]
-fn disable_windows_quick_edit() {
-    const STD_INPUT_HANDLE: u32 = -10i32 as u32;
-    const ENABLE_QUICK_EDIT_MODE: u32 = 0x0040;
-    const ENABLE_EXTENDED_FLAGS: u32 = 0x0080;
-
-    unsafe extern "system" {
-        fn GetStdHandle(nStdHandle: u32) -> *mut std::ffi::c_void;
-        fn GetConsoleMode(hConsoleHandle: *mut std::ffi::c_void, lpMode: *mut u32) -> i32;
-        fn SetConsoleMode(hConsoleHandle: *mut std::ffi::c_void, dwMode: u32) -> i32;
-    }
-
-    unsafe {
-        let handle = GetStdHandle(STD_INPUT_HANDLE);
-        let invalid = (-1isize) as *mut std::ffi::c_void;
-        if handle.is_null() || handle == invalid {
-            return;
-        }
-        let mut mode: u32 = 0;
-        if GetConsoleMode(handle, &mut mode) != 0 {
-            let new_mode = (mode & !ENABLE_QUICK_EDIT_MODE) | ENABLE_EXTENDED_FLAGS;
-            if new_mode != mode {
-                let _ = SetConsoleMode(handle, new_mode);
-            }
-        }
-    }
-}
-
-#[cfg(not(windows))]
-fn disable_windows_quick_edit() {}
 
 #[derive(Clone)]
 struct NonBlockingWriter {
@@ -279,7 +248,8 @@ fn load_or_first_run(path: &Path) -> eyre::Result<BotConfig> {
 
 #[tokio::main]
 async fn main() -> AppExit {
-    disable_windows_quick_edit();
+    // Before anything reads the console, so a stray click can't pause the bot.
+    console::disable_quick_edit();
 
     let cfg_path = Path::new(CONFIG_PATH);
     let config = match load_or_first_run(cfg_path) {
@@ -291,6 +261,8 @@ async fn main() -> AppExit {
     };
 
     let log_file_path = init_logging(&config);
+    diagnostics::install_panic_hook();
+    diagnostics::spawn_ctrl_c_logger();
     if let Some(path) = &log_file_path {
         info!("Saving session logs to {path}");
     }

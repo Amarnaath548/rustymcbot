@@ -19,6 +19,13 @@ use crate::{
 
 const PER_DROP_PATH_TIMEOUT: Duration = Duration::from_secs(6);
 const PICKUP_GOAL_RADIUS: f32 = 1.2;
+/// Drops higher than this above the bot's feet (e.g. resting on leaves) can't be walked to.
+const MAX_PICKUP_RISE: f64 = 2.5;
+
+/// Pure check: is a drop at `drop_y` low enough to reach from `bot_y` without climbing?
+pub fn is_reachable_height(bot_y: f64, drop_y: f64) -> bool {
+    drop_y - bot_y <= MAX_PICKUP_RISE
+}
 const MAX_SAFE_DROP_DEPTH: usize = 4;
 const AUTO_PICKUP_BREAK_BATCH: usize = 3;
 const AUTO_PICKUP_INTERVAL_TICKS: u64 = 80;
@@ -205,7 +212,13 @@ fn is_drop_entity_alive(bot: &Client, entity: Entity) -> bool {
 }
 
 fn is_safe_pickup_target(bot: &Client, drop_pos: Vec3) -> bool {
-    is_drop_spot_safe(bot, drop_pos) && movement::is_target_safe(bot, BlockPos::from(drop_pos))
+    let reachable = bot
+        .position()
+        .map(|p| is_reachable_height(p.y, drop_pos.y))
+        .unwrap_or(true);
+    reachable
+        && is_drop_spot_safe(bot, drop_pos)
+        && movement::is_target_safe(bot, BlockPos::from(drop_pos))
 }
 
 /// Walks to nearby safe item drops within `radius` of `origin`, returning the number collected.
@@ -476,5 +489,20 @@ mod tests {
             &[Some(BlockKind::Stone)],
             &safe_adj,
         ));
+    }
+}
+
+#[cfg(test)]
+mod height_tests {
+    use super::*;
+
+    #[test]
+    fn drops_far_above_the_bot_are_skipped() {
+        assert!(is_reachable_height(64.0, 64.1));
+        assert!(is_reachable_height(64.0, 66.5));
+        assert!(!is_reachable_height(64.0, 67.7));
+        assert!(!is_reachable_height(64.0, 69.0));
+        // Drops below are handled by the existing depth/hazard checks.
+        assert!(is_reachable_height(64.0, 60.0));
     }
 }
