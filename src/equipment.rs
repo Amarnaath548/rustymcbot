@@ -988,19 +988,48 @@ pub fn best_hotbar_tool_slot(menu: &Menu, block: BlockState, current_slot: u8) -
 
     // No specialized tool in hotbar for this block; keep current slot if it's empty/non-tool,
     // or pick first empty/non-durability slot so we don't waste pickaxe/sword durability on dirt.
-    let is_tool_or_weapon = |s: &ItemStack| {
-        weapon_score(s).is_some()
-            || tool_score(s, ToolCategory::Pickaxe).is_some()
-            || tool_score(s, ToolCategory::Axe).is_some()
-            || tool_score(s, ToolCategory::Shovel).is_some()
-            || tool_score(s, ToolCategory::Hoe).is_some()
-    };
     if !is_tool_or_weapon(&slots[PLAYER_HOTBAR_START + current_slot as usize]) {
         return current_slot;
     }
     (0..9usize)
         .find(|&hb| !is_tool_or_weapon(&slots[PLAYER_HOTBAR_START + hb]))
         .map_or(current_slot, |hb| hb as u8)
+}
+
+pub fn is_tool_or_weapon(stack: &ItemStack) -> bool {
+    weapon_score(stack).is_some()
+        || tool_score(stack, ToolCategory::Pickaxe).is_some()
+        || tool_score(stack, ToolCategory::Axe).is_some()
+        || tool_score(stack, ToolCategory::Shovel).is_some()
+        || tool_score(stack, ToolCategory::Hoe).is_some()
+}
+
+/// Picks a hotbar slot suitable for mining with fist: prefers an empty slot,
+/// falling back to any non-tool/non-weapon slot so tools do not take durability.
+pub fn best_fist_hotbar_slot(menu: &Menu, current_slot: u8) -> u8 {
+    let slots = menu.slots();
+    if let Some(empty_hb) = (0..9usize).find(|&hb| slots[PLAYER_HOTBAR_START + hb].is_empty()) {
+        return empty_hb as u8;
+    }
+    if !is_tool_or_weapon(&slots[PLAYER_HOTBAR_START + current_slot as usize]) {
+        return current_slot;
+    }
+    (0..9usize)
+        .find(|&hb| !is_tool_or_weapon(&slots[PLAYER_HOTBAR_START + hb]))
+        .map_or(current_slot, |hb| hb as u8)
+}
+
+pub async fn select_fist_slot(bot: &Client) {
+    if let Ok(menu) = bot.menu()
+        && let Ok(current) = bot.selected_hotbar_slot()
+    {
+        let target_hb = best_fist_hotbar_slot(&menu, current);
+        if target_hb != current {
+            bot.set_selected_hotbar_slot(target_hb);
+            let mut ticks = bot.get_tick_broadcaster();
+            let _ = ticks.recv().await;
+        }
+    }
 }
 
 pub async fn select_best_tool_for_block(
@@ -1166,6 +1195,25 @@ mod tests {
             best_hotbar_tool_slot(&menu, BlockState::from(BlockKind::Dirt), 0),
             0
         );
+    }
+
+    #[test]
+    fn best_fist_hotbar_slot_prefers_empty_then_non_tool() {
+        let mut menu = Menu::Player(azalea::inventory::Player::default());
+        *menu.slot_mut(PLAYER_HOTBAR_START).unwrap() = ItemStack::new(ItemKind::IronShovel, 1);
+        *menu.slot_mut(PLAYER_HOTBAR_START + 1).unwrap() = ItemStack::new(ItemKind::Dirt, 16);
+        *menu.slot_mut(PLAYER_HOTBAR_START + 2).unwrap() = ItemStack::Empty;
+
+        assert_eq!(best_fist_hotbar_slot(&menu, 0), 2);
+        assert_eq!(best_fist_hotbar_slot(&menu, 1), 2);
+
+        // When no empty slot exists, picks non-tool over tools/weapons.
+        for hb in 2..9usize {
+            *menu.slot_mut(PLAYER_HOTBAR_START + hb).unwrap() =
+                ItemStack::new(ItemKind::WoodenSword, 1);
+        }
+        assert_eq!(best_fist_hotbar_slot(&menu, 0), 1);
+        assert_eq!(best_fist_hotbar_slot(&menu, 1), 1);
     }
 
     #[test]

@@ -98,6 +98,8 @@ pub struct BotRuntime {
     pub force_eat_requested: bool,
     /// Positions a work job (woodcut/quarry/farm) gave up on; cleared on every mode change.
     pub work_skipped: Vec<BlockPos>,
+    /// Dirt blocks placed by woodcut while climbing a tall tree, in bottom-up order.
+    pub woodcut_pillar: Vec<BlockPos>,
     /// True while combat code is holding a manual walk direction (e.g. creeper kiting).
     pub combat_walking: bool,
     /// Background tasks spawned on Spawn; aborted on disconnect.
@@ -149,6 +151,7 @@ impl BotRuntime {
             force_equip_requested: false,
             force_eat_requested: false,
             work_skipped: Vec::new(),
+            woodcut_pillar: Vec::new(),
             combat_walking: false,
             worker_tasks: Vec::new(),
             paused: false,
@@ -182,6 +185,7 @@ impl BotRuntime {
         self.mode = mode;
         self.restocked_for_gen = None;
         self.work_skipped.clear();
+        self.woodcut_pillar.clear();
         self.paused = false;
         self.suppress_queue_after_finish = false;
         self.breaks_since_pickup = 0;
@@ -198,6 +202,7 @@ impl BotRuntime {
         self.active_status = "auto-dropoff".to_owned();
         self.restocked_for_gen = None;
         self.work_skipped.clear();
+        self.woodcut_pillar.clear();
         self.paused = false;
         self.suppress_queue_after_finish = suppress_queue_after_finish;
         self.cancel_generation

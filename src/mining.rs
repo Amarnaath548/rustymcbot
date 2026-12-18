@@ -87,6 +87,7 @@ pub fn is_gravity_hazard_block(kind: BlockKind) -> bool {
     )
 }
 
+#[cfg(test)]
 pub fn is_safe_to_mine_at(
     get_block: impl Fn(BlockPos) -> Option<BlockKind>,
     bot_block: Option<BlockPos>,
@@ -230,7 +231,7 @@ fn log_mining_diagnostics(bot: &Client, pos: BlockPos, reason: &str) {
     );
 }
 
-fn eye_distance_to_block(bot: &Client, pos: BlockPos) -> Option<f64> {
+pub fn eye_distance_to_block(bot: &Client, pos: BlockPos) -> Option<f64> {
     let feet = bot.position().ok()?;
     let eye_height = bot
         .ecs
@@ -247,7 +248,7 @@ pub async fn mine_block_at(
     expected_gen: u64,
     pos: BlockPos,
 ) -> MineOutcome {
-    mine_block_at_mode(bot, state, expected_gen, pos, false).await
+    mine_block_at_impl(bot, state, expected_gen, pos, false, true, false).await
 }
 
 /// `tree_mode` relaxes the fall-drop safety rules (see [`is_safe_to_mine_with`]).
@@ -257,6 +258,42 @@ pub async fn mine_block_at_mode(
     expected_gen: u64,
     pos: BlockPos,
     tree_mode: bool,
+) -> MineOutcome {
+    mine_block_at_impl(bot, state, expected_gen, pos, tree_mode, true, false).await
+}
+
+/// Mines `pos` without pathfinding (requires the bot's eyes to already be within 4.5 blocks).
+/// When `use_fist` is true, selects an empty/non-tool slot instead of equipping a tool.
+pub async fn mine_block_in_place(
+    bot: &Client,
+    state: &State,
+    expected_gen: u64,
+    pos: BlockPos,
+    tree_mode: bool,
+    use_fist: bool,
+) -> MineOutcome {
+    mine_block_at_impl(bot, state, expected_gen, pos, tree_mode, false, use_fist).await
+}
+
+/// Pathfinds if needed and mines `pos` using fist/non-tool slot.
+pub async fn mine_block_at_with_fist(
+    bot: &Client,
+    state: &State,
+    expected_gen: u64,
+    pos: BlockPos,
+    tree_mode: bool,
+) -> MineOutcome {
+    mine_block_at_impl(bot, state, expected_gen, pos, tree_mode, true, true).await
+}
+
+async fn mine_block_at_impl(
+    bot: &Client,
+    state: &State,
+    expected_gen: u64,
+    pos: BlockPos,
+    tree_mode: bool,
+    allow_pathfind: bool,
+    use_fist: bool,
 ) -> MineOutcome {
     if state.is_paused_or_cancelled(expected_gen) {
         return MineOutcome::SkippedOrCancelled;
@@ -271,55 +308,59 @@ pub async fn mine_block_at_mode(
     let Some(block_state) = world.read().get_block_state(pos) else {
         return MineOutcome::Unreachable;
     };
-    if let Err(hint) = equipment::ensure_correct_tool_in_hotbar(bot, block_state).await {
+    if !use_fist
+        && let Err(hint) = equipment::ensure_correct_tool_in_hotbar(bot, block_state).await
+    {
         return MineOutcome::BlockedNeedsTool(hint);
     }
 
-    // Allow up to 3 pathing legs if A* returns partial paths while digging toward an ore.
-    for _leg in 0..3 {
-        if state.is_paused_or_cancelled(expected_gen) {
+    if allow_pathfind {
+        // Allow up to 3 pathing legs if A* returns partial paths while digging toward an ore.
+        for _leg in 0..3 {
+            if state.is_paused_or_cancelled(expected_gen) {
+                stop_mining(bot);
+                return MineOutcome::SkippedOrCancelled;
+            }
+            let Ok(start_pos) = bot.position() else {
+                return MineOutcome::SkippedOrCancelled;
+            };
+            let start_dist = start_pos.distance_to(pos.center());
+            let eye_dist = eye_distance_to_block(bot, pos).unwrap_or(start_dist);
+            if eye_dist <= 4.1 {
+                break;
+            }
+
+            let opts = PathfinderOpts::new()
+                .allow_mining(true)
+                .retry_on_no_path(true)
+                .max_timeout(PathfinderTimeout::Time(Duration::from_secs(8)));
+
+            let ok = movement::goto_goal_with_opts_cancellable(
+                bot,
+                state,
+                expected_gen,
+                RadiusGoal::new(pos.center(), 2.8),
+                opts,
+            )
+            .await;
+            // Clear any leftover pathfinder mining state before we mine the target ourselves.
             stop_mining(bot);
-            return MineOutcome::SkippedOrCancelled;
-        }
-        let Ok(start_pos) = bot.position() else {
-            return MineOutcome::SkippedOrCancelled;
-        };
-        let start_dist = start_pos.distance_to(pos.center());
-        let eye_dist = eye_distance_to_block(bot, pos).unwrap_or(start_dist);
-        if eye_dist <= 4.1 {
-            break;
-        }
+            if !ok || state.is_paused_or_cancelled(expected_gen) {
+                return MineOutcome::SkippedOrCancelled;
+            }
 
-        let opts = PathfinderOpts::new()
-            .allow_mining(true)
-            .retry_on_no_path(true)
-            .max_timeout(PathfinderTimeout::Time(Duration::from_secs(8)));
-
-        let ok = movement::goto_goal_with_opts_cancellable(
-            bot,
-            state,
-            expected_gen,
-            RadiusGoal::new(pos.center(), 2.8),
-            opts,
-        )
-        .await;
-        // Clear any leftover pathfinder mining state before we mine the target ourselves.
-        stop_mining(bot);
-        if !ok || state.is_paused_or_cancelled(expected_gen) {
-            return MineOutcome::SkippedOrCancelled;
-        }
-
-        let Ok(after_pos) = bot.position() else {
-            return MineOutcome::SkippedOrCancelled;
-        };
-        let after_dist = after_pos.distance_to(pos.center());
-        let after_eye = eye_distance_to_block(bot, pos).unwrap_or(after_dist);
-        if after_eye <= 4.3 {
-            break;
-        }
-        // Stop retrying this block if we didn't make meaningful progress.
-        if after_dist + 1.5 >= start_dist {
-            return MineOutcome::Unreachable;
+            let Ok(after_pos) = bot.position() else {
+                return MineOutcome::SkippedOrCancelled;
+            };
+            let after_dist = after_pos.distance_to(pos.center());
+            let after_eye = eye_distance_to_block(bot, pos).unwrap_or(after_dist);
+            if after_eye <= 4.3 {
+                break;
+            }
+            // Stop retrying this block if we didn't make meaningful progress.
+            if after_dist + 1.5 >= start_dist {
+                return MineOutcome::Unreachable;
+            }
         }
     }
 
@@ -337,7 +378,9 @@ pub async fn mine_block_at_mode(
     if is_fluid_or_unbreakable(BlockKind::from(current_state)) {
         return MineOutcome::Unreachable;
     }
-    if let Err(hint) = equipment::select_best_tool_for_block(bot, current_state).await {
+    if use_fist {
+        equipment::select_fist_slot(bot).await;
+    } else if let Err(hint) = equipment::select_best_tool_for_block(bot, current_state).await {
         return MineOutcome::BlockedNeedsTool(hint);
     }
     if state.is_paused_or_cancelled(expected_gen) {

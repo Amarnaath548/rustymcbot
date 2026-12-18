@@ -1,14 +1,20 @@
-use std::{collections::HashMap, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    time::Duration,
+};
 
 use azalea::{
-    BlockPos, Client,
+    BlockPos, Client, Vec3, WalkDirection,
     block::{
         BlockState, BlockStates,
         blocks::{Beetroots, Carrots, Potatoes, Wheat},
         properties::{BeetrootsAge, CarrotsAge, PotatoesAge, WheatAge},
     },
-    entity::metadata::SleepingPos,
-    pathfinder::{PathfinderClientExt, goals::RadiusGoal},
+    entity::{Physics, metadata::SleepingPos},
+    pathfinder::{
+        PathfinderClientExt,
+        goals::{BlockPosGoal, RadiusGoal},
+    },
     registry::{
         builtin::{BlockKind, ItemKind},
         tags::blocks::{BEDS, CROPS, LOGS},
@@ -483,12 +489,459 @@ fn note_work_failure(
     false
 }
 
-async fn woodcut_step(bot: &Client, state: &State, expected_gen: u64, replant: bool) -> bool {
-    let Ok(bot_vec) = bot.position() else {
+const MAX_WOODCUT_CLIMB_BLOCKS: usize = 32;
+const DIRECT_REACH_EYE_DIST: f64 = 4.35;
+const MAX_COLUMN_HORIZ_REACH_SQ: i32 = 18;
+
+fn block_kind_at(bot: &Client, pos: BlockPos) -> Option<BlockKind> {
+    bot.world()
+        .ok()?
+        .read()
+        .get_block_state(pos)
+        .map(|s| s.to_trait().as_block_kind())
+}
+
+fn is_soil_block(kind: BlockKind) -> bool {
+    matches!(
+        kind,
+        BlockKind::Dirt | BlockKind::GrassBlock | BlockKind::Podzol | BlockKind::RootedDirt
+    )
+}
+
+fn is_on_ground(bot: &Client) -> bool {
+    bot.ecs
+        .read()
+        .get::<Physics>(bot.entity)
+        .is_some_and(|p| p.on_ground())
+}
+
+async fn wait_until_on_ground(bot: &Client, state: &State, expected_gen: u64, max_ticks: usize) {
+    if is_on_ground(bot) {
+        return;
+    }
+    let mut ticks = bot.get_tick_broadcaster();
+    for _ in 0..max_ticks {
+        if state.is_paused_or_cancelled(expected_gen) || is_on_ground(bot) {
+            break;
+        }
+        match ticks.recv().await {
+            Ok(()) | Err(RecvError::Lagged(_)) => {}
+            Err(RecvError::Closed) => break,
+        }
+    }
+}
+
+fn horiz_dist_to_col(pos: Vec3, col_x: i32, col_z: i32) -> f64 {
+    let tx = f64::from(col_x) + 0.5;
+    let tz = f64::from(col_z) + 0.5;
+    (pos.x - tx).hypot(pos.z - tz)
+}
+
+/// Gently centers the bot inside `(col_x, col_z)` while crouching so pillaring straight up
+/// and mining down do not clip adjacent blocks or slip off the 1x1 column.
+async fn center_on_column(
+    bot: &Client,
+    state: &State,
+    expected_gen: u64,
+    col_x: i32,
+    col_z: i32,
+) -> bool {
+    let Ok(start) = bot.position() else {
         return false;
     };
-    let center: BlockPos = bot_vec.into();
+    let mut prev_dist = horiz_dist_to_col(start, col_x, col_z);
+    if prev_dist <= 0.18 {
+        return true;
+    }
+    let tx = f64::from(col_x) + 0.5;
+    let tz = f64::from(col_z) + 0.5;
 
+    let _ = bot.set_crouching(true);
+    bot.look_at(Vec3::new(tx, start.y + 1.62, tz));
+    bot.wait_updates(1).await;
+    bot.walk(WalkDirection::Forward);
+
+    let mut ticks = bot.get_tick_broadcaster();
+    for _ in 0..18 {
+        if state.is_paused_or_cancelled(expected_gen) {
+            break;
+        }
+        match ticks.recv().await {
+            Ok(()) | Err(RecvError::Lagged(_)) => {}
+            Err(RecvError::Closed) => break,
+        }
+        let Ok(pos) = bot.position() else {
+            break;
+        };
+        let dist = horiz_dist_to_col(pos, col_x, col_z);
+        if dist <= 0.18 || dist > prev_dist + 0.03 {
+            break;
+        }
+        prev_dist = dist;
+        bot.look_at(Vec3::new(tx, pos.y + 1.62, tz));
+    }
+
+    bot.walk(WalkDirection::None);
+    let _ = bot.set_crouching(false);
+    bot.wait_ticks(1).await;
+
+    bot.position()
+        .is_ok_and(|p| horiz_dist_to_col(p, col_x, col_z) <= 0.45)
+}
+
+async fn move_to_stand_base(
+    bot: &Client,
+    state: &State,
+    expected_gen: u64,
+    stand_base: BlockPos,
+) -> bool {
+    if !movement::goto_goal_cancellable(bot, state, expected_gen, BlockPosGoal(stand_base)).await
+    {
+        if state.is_paused_or_cancelled(expected_gen) {
+            return false;
+        }
+        let _ = movement::goto_goal_cancellable(
+            bot,
+            state,
+            expected_gen,
+            RadiusGoal::new(stand_base.center(), 1.2),
+        )
+        .await;
+    }
+    if state.is_paused_or_cancelled(expected_gen) {
+        return false;
+    }
+    let Ok(pos) = bot.position() else {
+        return false;
+    };
+    if horiz_dist_to_col(pos, stand_base.x, stand_base.z) > 1.2
+        || (pos.y - f64::from(stand_base.y)).abs() > 1.2
+    {
+        return false;
+    }
+    center_on_column(bot, state, expected_gen, stand_base.x, stand_base.z).await
+}
+
+fn find_stand_base_under(bot: &Client, pos: BlockPos) -> BlockPos {
+    let mut cur = pos;
+    for _ in 0..32 {
+        let below = cur.down(1);
+        let Some(kind) = block_kind_at(bot, below) else {
+            break;
+        };
+        if movement::is_empty_for_fall(kind) {
+            cur = below;
+        } else {
+            break;
+        }
+    }
+    cur
+}
+
+/// Clears logs, leaves, or vines directly above `feet_block` so the bot can jump and stand
+/// 1 block higher without bonking its head.
+async fn clear_headroom_for_climb(
+    bot: &Client,
+    state: &State,
+    expected_gen: u64,
+    feet_block: BlockPos,
+) -> bool {
+    for dy in [1, 2, 3] {
+        if state.is_paused_or_cancelled(expected_gen) {
+            return false;
+        }
+        let check_pos = feet_block.up(dy);
+        let Some(kind) = block_kind_at(bot, check_pos) else {
+            return false;
+        };
+        let must_clear = dy <= 2 && (!building::is_replaceable(kind) || kind == BlockKind::Vine);
+        let optional_canopy = dy == 3
+            && (trees::is_trunk_log_kind(kind)
+                || trees::is_leaves_kind(kind)
+                || kind == BlockKind::Vine);
+        if !must_clear && !optional_canopy {
+            continue;
+        }
+        if mining::is_fluid_or_unbreakable(kind) {
+            return false;
+        }
+        match mining::mine_block_in_place(bot, state, expected_gen, check_pos, true, false).await {
+            mining::MineOutcome::Mined => {
+                if trees::is_trunk_log_kind(kind) {
+                    state.0.lock().job_blocks_mined += 1;
+                }
+            }
+            _ if must_clear => return false,
+            _ => {}
+        }
+    }
+    true
+}
+
+/// Jumps and places a dirt block at `target` (directly beneath the bot's feet).
+async fn jump_and_place_dirt(
+    bot: &Client,
+    state: &State,
+    expected_gen: u64,
+    target: BlockPos,
+) -> bool {
+    if state.is_paused_or_cancelled(expected_gen) {
+        return false;
+    }
+    let support_pos = target.down(1);
+    let Some(target_kind) = block_kind_at(bot, target) else {
+        return false;
+    };
+    if !building::is_replaceable(target_kind) {
+        return false;
+    }
+    let Some(support_kind) = block_kind_at(bot, support_pos) else {
+        return false;
+    };
+    if building::is_replaceable(support_kind) || mining::is_fluid_or_unbreakable(support_kind) {
+        return false;
+    }
+    if !equipment::select_item_in_hotbar(bot, ItemKind::Dirt).await {
+        return false;
+    }
+
+    wait_until_on_ground(bot, state, expected_gen, 10).await;
+    if state.is_paused_or_cancelled(expected_gen) {
+        return false;
+    }
+
+    bot.look_at(support_pos.center().up(0.5));
+    bot.wait_updates(2).await;
+    if state.is_paused_or_cancelled(expected_gen) {
+        return false;
+    }
+
+    bot.jump();
+    let mut ticks = bot.get_tick_broadcaster();
+    let mut placed_sent = false;
+    for _ in 0..16 {
+        if state.is_paused_or_cancelled(expected_gen) {
+            return false;
+        }
+        match ticks.recv().await {
+            Ok(()) | Err(RecvError::Lagged(_)) => {}
+            Err(RecvError::Closed) => return false,
+        }
+        bot.look_at(support_pos.center().up(0.5));
+
+        if !placed_sent
+            && let Ok(pos) = bot.position()
+            && pos.y >= f64::from(target.y) + 1.001
+        {
+            bot.block_interact(support_pos);
+            placed_sent = true;
+        }
+        if placed_sent
+            && block_kind_at(bot, target).is_some_and(|k| !building::is_replaceable(k))
+        {
+            wait_until_on_ground(bot, state, expected_gen, 8).await;
+            return true;
+        }
+    }
+
+    if block_kind_at(bot, target).is_some_and(|k| !building::is_replaceable(k))
+        && bot
+            .position()
+            .is_ok_and(|p| p.y >= f64::from(target.y) + 0.85)
+    {
+        wait_until_on_ground(bot, state, expected_gen, 6).await;
+        return true;
+    }
+    false
+}
+
+/// Mines all dirt blocks in `state.woodcut_pillar` from top to bottom using fist.
+async fn teardown_dirt_pillar(bot: &Client, state: &State, expected_gen: u64) -> bool {
+    loop {
+        if state.is_paused_or_cancelled(expected_gen) {
+            return false;
+        }
+        let Some(dirt_pos) = state.0.lock().woodcut_pillar.last().copied() else {
+            return true;
+        };
+        if block_kind_at(bot, dirt_pos).is_none_or(building::is_replaceable) {
+            state.0.lock().woodcut_pillar.pop();
+            continue;
+        }
+
+        if let Ok(pos) = bot.position()
+            && pos.y >= f64::from(dirt_pos.y) + 0.5
+            && horiz_dist_to_col(pos, dirt_pos.x, dirt_pos.z) <= 0.85
+        {
+            let _ = center_on_column(bot, state, expected_gen, dirt_pos.x, dirt_pos.z).await;
+            wait_until_on_ground(bot, state, expected_gen, 15).await;
+        }
+
+        let outcome = if mining::eye_distance_to_block(bot, dirt_pos).is_some_and(|d| d <= 4.5) {
+            mining::mine_block_in_place(bot, state, expected_gen, dirt_pos, true, true).await
+        } else {
+            mining::mine_block_at_with_fist(bot, state, expected_gen, dirt_pos, true).await
+        };
+
+        match outcome {
+            mining::MineOutcome::Mined => {
+                state.0.lock().woodcut_pillar.pop();
+                wait_until_on_ground(bot, state, expected_gen, 15).await;
+            }
+            mining::MineOutcome::SkippedOrCancelled => return false,
+            mining::MineOutcome::Unreachable | mining::MineOutcome::BlockedNeedsTool(_) => {
+                warn!("Could not mine woodcut pillar dirt at {dirt_pos:?}; dropping from list.");
+                state.0.lock().woodcut_pillar.pop();
+            }
+        }
+    }
+}
+
+fn refresh_remaining_logs(
+    bot: &Client,
+    state: &State,
+    tree_logs: &[BlockPos],
+    stand_x: i32,
+    stand_z: i32,
+) -> Vec<BlockPos> {
+    let skipped = state.0.lock().work_skipped.clone();
+    let mut remaining: Vec<BlockPos> = tree_logs
+        .iter()
+        .copied()
+        .filter(|pos| !skipped.contains(pos))
+        .filter(|&pos| block_kind_at(bot, pos).is_some_and(trees::is_trunk_log_kind))
+        .collect();
+    trees::sort_logs_bottom_up(&mut remaining, stand_x, stand_z);
+    remaining
+}
+
+fn mark_column_logs_skipped(state: &State, remaining: &[BlockPos], stand_x: i32, stand_z: i32) {
+    let mut rt = state.0.lock();
+    for &p in remaining {
+        let dx = p.x - stand_x;
+        let dz = p.z - stand_z;
+        if dx * dx + dz * dz <= MAX_COLUMN_HORIZ_REACH_SQ && !rt.work_skipped.contains(&p) {
+            rt.work_skipped.push(p);
+        }
+    }
+}
+
+/// Stands at `stand_base` and cuts all reachable logs of `tree_logs` upwards, jumping and
+/// placing dirt below when higher logs are out of reach.
+async fn fell_column(
+    bot: &Client,
+    state: &State,
+    expected_gen: u64,
+    tree_logs: &[BlockPos],
+    stand_base: BlockPos,
+) -> Result<(), &'static str> {
+    if state.0.lock().woodcut_pillar.is_empty()
+        && !move_to_stand_base(bot, state, expected_gen, stand_base).await
+    {
+        return Ok(());
+    }
+
+    loop {
+        if state.is_paused_or_cancelled(expected_gen) {
+            return Ok(());
+        }
+        let remaining = refresh_remaining_logs(bot, state, tree_logs, stand_base.x, stand_base.z);
+        if remaining.is_empty() {
+            return Ok(());
+        }
+
+        let direct_target = remaining.iter().copied().find(|&pos| {
+            mining::eye_distance_to_block(bot, pos).is_some_and(|d| d <= DIRECT_REACH_EYE_DIST)
+                && mining::is_safe_to_mine_mode(bot, pos, true)
+        });
+
+        if let Some(target) = direct_target {
+            match mining::mine_block_in_place(bot, state, expected_gen, target, true, false).await {
+                mining::MineOutcome::Mined => {
+                    state.0.lock().job_blocks_mined += 1;
+                    continue;
+                }
+                mining::MineOutcome::SkippedOrCancelled => return Ok(()),
+                mining::MineOutcome::BlockedNeedsTool(hint) => return Err(hint),
+                mining::MineOutcome::Unreachable => {
+                    state.0.lock().work_skipped.push(target);
+                    continue;
+                }
+            }
+        }
+
+        let Ok(bot_pos) = bot.position() else {
+            return Ok(());
+        };
+        let bot_eye_y = bot_pos.y + 1.62;
+        let has_high_column_logs = remaining.iter().any(|p| {
+            let dx = p.x - stand_base.x;
+            let dz = p.z - stand_base.z;
+            dx * dx + dz * dz <= MAX_COLUMN_HORIZ_REACH_SQ && f64::from(p.y) > bot_eye_y - 0.5
+        });
+        if !has_high_column_logs {
+            return Ok(());
+        }
+
+        let pillar_len = state.0.lock().woodcut_pillar.len();
+        if pillar_len >= MAX_WOODCUT_CLIMB_BLOCKS {
+            warn!("Reached max woodcut climb height ({MAX_WOODCUT_CLIMB_BLOCKS}); skipping upper logs.");
+            mark_column_logs_skipped(state, &remaining, stand_base.x, stand_base.z);
+            return Ok(());
+        }
+
+        if horiz_dist_to_col(bot_pos, stand_base.x, stand_base.z) > 0.85 {
+            if pillar_len == 0 && move_to_stand_base(bot, state, expected_gen, stand_base).await {
+                continue;
+            }
+            return Ok(());
+        }
+
+        if !center_on_column(bot, state, expected_gen, stand_base.x, stand_base.z).await {
+            return Ok(());
+        }
+        let Ok(centered_pos) = bot.position() else {
+            return Ok(());
+        };
+        let feet_block = BlockPos::new(
+            stand_base.x,
+            (centered_pos.y + 0.1).floor() as i32,
+            stand_base.z,
+        );
+
+        if !clear_headroom_for_climb(bot, state, expected_gen, feet_block).await {
+            mark_column_logs_skipped(state, &remaining, stand_base.x, stand_base.z);
+            return Ok(());
+        }
+
+        if equipment::count_item_in_inventory(bot, ItemKind::Dirt) == 0 {
+            info!("Out of dirt to climb taller tree; skipping remaining upper logs.");
+            mark_column_logs_skipped(state, &remaining, stand_base.x, stand_base.z);
+            return Ok(());
+        }
+
+        let mut placed = jump_and_place_dirt(bot, state, expected_gen, feet_block).await;
+        if !placed && !state.is_paused_or_cancelled(expected_gen) {
+            let _ = center_on_column(bot, state, expected_gen, stand_base.x, stand_base.z).await;
+            placed = jump_and_place_dirt(bot, state, expected_gen, feet_block).await;
+        }
+        if placed {
+            let mut rt = state.0.lock();
+            rt.woodcut_pillar.push(feet_block);
+            rt.job_blocks_placed += 1;
+        } else {
+            warn!("Could not pillar dirt at {feet_block:?}; skipping remaining upper logs.");
+            mark_column_logs_skipped(state, &remaining, stand_base.x, stand_base.z);
+            return Ok(());
+        }
+    }
+}
+
+fn find_next_tree(
+    bot: &Client,
+    state: &State,
+    bot_vec: Vec3,
+) -> Option<(Vec<BlockPos>, BlockPos, BlockKind)> {
     let (skipped, natural_only) = {
         let rt = state.0.lock();
         (
@@ -496,61 +949,203 @@ async fn woodcut_step(bot: &Client, state: &State, expected_gen: u64, replant: b
             rt.config.behavior.woodcut_natural_only,
         )
     };
-    let logs: Vec<BlockPos> = {
-        let Ok(world) = bot.world() else {
-            return false;
+    let center: BlockPos = bot_vec.into();
+    let world = bot.world().ok()?;
+    let log_states = BlockStates::from(&*LOGS);
+    let w = world.read();
+    let get = |p: BlockPos| w.get_block_state(p).map(|s| s.to_trait().as_block_kind());
+
+    let seeds: Vec<BlockPos> = w
+        .find_blocks(center, &log_states)
+        .filter(|pos| !skipped.contains(pos))
+        .take(256)
+        .filter(|pos| pos.center().distance_to(bot_vec) <= 40.0)
+        .collect();
+
+    let mut visited = HashSet::new();
+    for seed in seeds {
+        if visited.contains(&seed) {
+            continue;
+        }
+        let mut cluster = trees::collect_tree_logs(get, seed);
+        for &p in &cluster {
+            visited.insert(p);
+        }
+        cluster.retain(|p| !skipped.contains(p));
+        if cluster.is_empty() {
+            continue;
+        }
+        if natural_only && !trees::is_natural_tree_cluster(get, &cluster) {
+            continue;
+        }
+        let Some(base) = trees::choose_trunk_base(&cluster, bot_vec) else {
+            continue;
         };
-        let log_states = BlockStates::from(&*LOGS);
-        let w = world.read();
-        let get = |p: BlockPos| w.get_block_state(p).map(|s| s.to_trait().as_block_kind());
-        w.find_blocks(center, &log_states)
-            .filter(|pos| !skipped.contains(pos))
-            .take(256)
-            .filter(|pos| pos.center().distance_to(bot_vec) <= 40.0)
-            .filter(|&pos| !natural_only || trees::is_natural_tree_log(get, pos))
-            .take(32)
-            .collect()
+        if !cluster
+            .iter()
+            .any(|&p| mining::is_safe_to_mine_with(get, Some(center), p, true))
+        {
+            continue;
+        }
+        let seed_kind = get(base).or_else(|| get(seed))?;
+        return Some((cluster, base, seed_kind));
+    }
+    None
+}
+
+async fn woodcut_step(bot: &Client, state: &State, expected_gen: u64, replant: bool) -> bool {
+    let Ok(bot_vec) = bot.position() else {
+        return false;
     };
 
-    // Tree mode: upper trunk logs hang over air once the lower ones are cut, which the
-    // normal fall-drop rule would reject, leaving trees half cut.
-    let Some(target) = logs
-        .into_iter()
-        .find(|&pos| mining::is_safe_to_mine_mode(bot, pos, true))
-    else {
+    // Resume an unfinished dirt pillar (e.g. after !pause / !resume).
+    let pillar_base = state.0.lock().woodcut_pillar.first().copied();
+    if let Some(pillar_base) = pillar_base {
+        let seed_above = (pillar_base.y..=pillar_base.y + MAX_WOODCUT_CLIMB_BLOCKS as i32)
+            .find_map(|y| {
+                let p = BlockPos::new(pillar_base.x, y, pillar_base.z);
+                block_kind_at(bot, p)
+                    .filter(|&k| trees::is_trunk_log_kind(k))
+                    .map(|_| p)
+            });
+        if let Some(seed) = seed_above
+            && let Ok(world) = bot.world()
+        {
+            let tree_logs = {
+                let w = world.read();
+                let get = |p: BlockPos| w.get_block_state(p).map(|s| s.to_trait().as_block_kind());
+                trees::collect_tree_logs(get, seed)
+            };
+            if let Err(hint) = fell_column(bot, state, expected_gen, &tree_logs, pillar_base).await
+            {
+                bot.chat(format!("Woodcut stopped: I need {hint}."));
+                return false;
+            }
+        }
+        if !teardown_dirt_pillar(bot, state, expected_gen).await {
+            return true;
+        }
+        return true;
+    }
+
+    let Some((tree_logs, base, seed_kind)) = find_next_tree(bot, state, bot_vec) else {
         if state.0.lock().job_blocks_mined > 0 {
             pickup::maybe_auto_pickup_after_break(bot, state, expected_gen, bot_vec, true).await;
         }
         return false;
     };
 
-    let below_pos = target.down(1);
-    let was_on_soil = if replant {
-        bot.world()
-            .ok()
-            .and_then(|w| w.read().get_block_state(below_pos))
-            .is_some_and(|s| {
-                matches!(
-                    s.to_trait().as_block_kind(),
-                    BlockKind::Dirt
-                        | BlockKind::GrassBlock
-                        | BlockKind::Podzol
-                        | BlockKind::RootedDirt
-                )
-            })
-    } else {
-        false
-    };
+    let mined_before = state.0.lock().job_blocks_mined;
+    let ground_stand = find_stand_base_under(bot, base);
+    let soil_pos = (replant
+        && ground_stand == base
+        && block_kind_at(bot, base.down(1)).is_some_and(is_soil_block))
+    .then(|| base.down(1));
 
-    match mining::mine_block_at_mode(bot, state, expected_gen, target, true).await {
-        mining::MineOutcome::Mined => {
-            state.0.lock().job_blocks_mined += 1;
+    // Cut the bottom 2 logs first so the bot can stand directly below the trunk.
+    // If the bottom-most log cannot be reached yet, leave it and cut the 2 logs above it,
+    // standing on top of the left log and cutting it after climbing back down.
+    let mut left_bottom: Option<BlockPos> = None;
+    let mut stand_base = ground_stand;
+    if ground_stand == base {
+        let mut cut_bottom_count = 0usize;
+        if block_kind_at(bot, base).is_some_and(trees::is_trunk_log_kind) {
+            match mining::mine_block_at_mode(bot, state, expected_gen, base, true).await {
+                mining::MineOutcome::Mined => {
+                    state.0.lock().job_blocks_mined += 1;
+                    cut_bottom_count += 1;
+                }
+                mining::MineOutcome::Unreachable => {
+                    left_bottom = Some(base);
+                }
+                outcome => return note_work_failure(state, expected_gen, base, outcome),
+            }
         }
-        outcome => return note_work_failure(state, expected_gen, target, outcome),
+        for dy in 1..=2 {
+            if cut_bottom_count >= 2 {
+                break;
+            }
+            let pos = base.up(dy);
+            if block_kind_at(bot, pos).is_some_and(trees::is_trunk_log_kind) {
+                match mining::mine_block_at_mode(bot, state, expected_gen, pos, true).await {
+                    mining::MineOutcome::Mined => {
+                        state.0.lock().job_blocks_mined += 1;
+                        cut_bottom_count += 1;
+                    }
+                    mining::MineOutcome::Unreachable => {
+                        state.0.lock().work_skipped.push(pos);
+                    }
+                    outcome => return note_work_failure(state, expected_gen, pos, outcome),
+                }
+            }
+        }
+        if left_bottom.is_some() {
+            stand_base = base.up(1);
+        }
     }
 
-    if replant && was_on_soil {
-        for sapling in [
+    if let Err(hint) = fell_column(bot, state, expected_gen, &tree_logs, stand_base).await {
+        let _ = teardown_dirt_pillar(bot, state, expected_gen).await;
+        bot.chat(format!("Woodcut stopped: I need {hint}."));
+        return false;
+    }
+
+    if !teardown_dirt_pillar(bot, state, expected_gen).await {
+        return true;
+    }
+
+    // Cut any bottom 1 log that was left before (or remained at base).
+    let bottom_check = left_bottom.unwrap_or(base);
+    if !state.is_paused_or_cancelled(expected_gen)
+        && !state.0.lock().work_skipped.contains(&bottom_check)
+        && block_kind_at(bot, bottom_check).is_some_and(trees::is_trunk_log_kind)
+    {
+        match mining::mine_block_at_mode(bot, state, expected_gen, bottom_check, true).await {
+            mining::MineOutcome::Mined => {
+                state.0.lock().job_blocks_mined += 1;
+            }
+            mining::MineOutcome::Unreachable => {
+                state.0.lock().work_skipped.push(bottom_check);
+            }
+            outcome => return note_work_failure(state, expected_gen, bottom_check, outcome),
+        }
+    }
+
+    // Clean up any wide horizontal branch columns of the same tree (e.g. tall oak).
+    for _ in 0..2 {
+        if state.is_paused_or_cancelled(expected_gen) {
+            return true;
+        }
+        let remaining = refresh_remaining_logs(bot, state, &tree_logs, stand_base.x, stand_base.z);
+        let Some(next_branch) = remaining.first().copied() else {
+            break;
+        };
+        let branch_stand = find_stand_base_under(bot, next_branch);
+        if let Err(hint) = fell_column(bot, state, expected_gen, &tree_logs, branch_stand).await {
+            let _ = teardown_dirt_pillar(bot, state, expected_gen).await;
+            bot.chat(format!("Woodcut stopped: I need {hint}."));
+            return false;
+        }
+        if !teardown_dirt_pillar(bot, state, expected_gen).await {
+            return true;
+        }
+        // Avoid infinite loop if a branch couldn't be reached from its column either.
+        let still_left =
+            refresh_remaining_logs(bot, state, &tree_logs, branch_stand.x, branch_stand.z);
+        if !still_left.is_empty() {
+            mark_column_logs_skipped(state, &still_left, branch_stand.x, branch_stand.z);
+        }
+    }
+
+    if replant
+        && let Some(soil) = soil_pos
+        && block_kind_at(bot, soil.up(1)).is_some_and(building::is_replaceable)
+    {
+        let mut sapling_order = Vec::with_capacity(8);
+        if let Some(preferred) = trees::sapling_for_log(seed_kind) {
+            sapling_order.push(preferred);
+        }
+        for s in [
             ItemKind::OakSapling,
             ItemKind::SpruceSapling,
             ItemKind::BirchSapling,
@@ -559,20 +1154,27 @@ async fn woodcut_step(bot: &Client, state: &State, expected_gen: u64, replant: b
             ItemKind::DarkOakSapling,
             ItemKind::CherrySapling,
         ] {
+            if !sapling_order.contains(&s) {
+                sapling_order.push(s);
+            }
+        }
+        for sapling in sapling_order {
             if equipment::select_item_in_hotbar(bot, sapling).await {
-                bot.look_at(below_pos.center().up(0.5));
-                bot.block_interact(below_pos);
+                bot.look_at(soil.center().up(0.5));
+                bot.block_interact(soil);
+                bot.wait_ticks(1).await;
                 break;
             }
         }
     }
 
     // Logs fall to the ground and the normal throttle can leave them lying there, so force
-    // a sweep every few logs.
-    let force = state.0.lock().job_blocks_mined % 3 == 0;
+    // a sweep every few logs (and after felling a tall tree).
+    let mined_now = state.0.lock().job_blocks_mined;
+    let mined_this_tree = mined_now.saturating_sub(mined_before);
+    let force = mined_this_tree >= 3 || (mined_now > 0 && mined_now % 3 == 0);
     let got =
-        pickup::maybe_auto_pickup_after_break(bot, state, expected_gen, target.center(), force)
-            .await;
+        pickup::maybe_auto_pickup_after_break(bot, state, expected_gen, base.center(), force).await;
     if force {
         info!("Woodcut pickup sweep collected {got} item(s)");
     }
@@ -856,6 +1458,12 @@ pub fn compute_needs_for_mode(bot: &Client, mode: &BotMode) -> Vec<SupplyNeed> {
         BotMode::Work(WorkJob::Woodcut { .. }) => {
             if !equipment::has_tool_category(bot, ToolCategory::Axe) {
                 needs.push(SupplyNeed::ToolCategory(ToolCategory::Axe));
+            }
+            if equipment::count_item_in_inventory(bot, ItemKind::Dirt) < 16 {
+                needs.push(SupplyNeed::ItemCount {
+                    item: ItemKind::Dirt,
+                    count: 32,
+                });
             }
             if !equipment::has_food_in_inventory(bot) {
                 needs.push(SupplyNeed::Food);
