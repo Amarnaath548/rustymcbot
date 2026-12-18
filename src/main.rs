@@ -15,7 +15,10 @@ use std::{
     fs::{File, OpenOptions},
     io::{self, IsTerminal, Write},
     path::Path,
-    sync::{Arc, OnceLock},
+    sync::{
+        Arc, OnceLock,
+        mpsc::{self, SyncSender},
+    },
     time::Duration,
 };
 
@@ -88,6 +91,104 @@ use crate::{
 };
 
 const CONFIG_PATH: &str = "config.toml";
+const STDOUT_LOG_QUEUE_CAPACITY: usize = 1024;
+
+/// Disables Windows Console Host QuickEdit mode on stdin so clicking inside a
+/// PowerShell/CMD window does not pause stdout and starve the bot's event loop.
+#[cfg(windows)]
+fn disable_windows_quick_edit() {
+    const STD_INPUT_HANDLE: u32 = -10i32 as u32;
+    const ENABLE_QUICK_EDIT_MODE: u32 = 0x0040;
+    const ENABLE_EXTENDED_FLAGS: u32 = 0x0080;
+
+    unsafe extern "system" {
+        fn GetStdHandle(nStdHandle: u32) -> *mut std::ffi::c_void;
+        fn GetConsoleMode(hConsoleHandle: *mut std::ffi::c_void, lpMode: *mut u32) -> i32;
+        fn SetConsoleMode(hConsoleHandle: *mut std::ffi::c_void, dwMode: u32) -> i32;
+    }
+
+    unsafe {
+        let handle = GetStdHandle(STD_INPUT_HANDLE);
+        let invalid = (-1isize) as *mut std::ffi::c_void;
+        if handle.is_null() || handle == invalid {
+            return;
+        }
+        let mut mode: u32 = 0;
+        if GetConsoleMode(handle, &mut mode) != 0 {
+            let new_mode = (mode & !ENABLE_QUICK_EDIT_MODE) | ENABLE_EXTENDED_FLAGS;
+            if new_mode != mode {
+                let _ = SetConsoleMode(handle, new_mode);
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn disable_windows_quick_edit() {}
+
+#[derive(Clone)]
+struct NonBlockingWriter {
+    tx: SyncSender<Vec<u8>>,
+}
+
+impl NonBlockingWriter {
+    fn spawn<W: Write + Send + 'static>(mut writer: W, capacity: usize) -> Self {
+        let (tx, rx) = mpsc::sync_channel::<Vec<u8>>(capacity);
+        let _ = std::thread::Builder::new()
+            .name("stdout-logger".to_owned())
+            .spawn(move || {
+                while let Ok(chunk) = rx.recv() {
+                    if writer.write_all(&chunk).is_err() {
+                        break;
+                    }
+                    let _ = writer.flush();
+                }
+            });
+        Self { tx }
+    }
+}
+
+struct NonBlockingWriterGuard {
+    tx: SyncSender<Vec<u8>>,
+    buf: Vec<u8>,
+}
+
+impl NonBlockingWriterGuard {
+    fn send_pending(&mut self) {
+        if !self.buf.is_empty() {
+            let _ = self.tx.try_send(std::mem::take(&mut self.buf));
+        }
+    }
+}
+
+impl Write for NonBlockingWriterGuard {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.buf.extend_from_slice(buf);
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.send_pending();
+        Ok(())
+    }
+}
+
+impl Drop for NonBlockingWriterGuard {
+    fn drop(&mut self) {
+        self.send_pending();
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for NonBlockingWriter {
+    type Writer = NonBlockingWriterGuard;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        NonBlockingWriterGuard {
+            tx: self.tx.clone(),
+            buf: Vec::with_capacity(128),
+        }
+    }
+}
 
 #[derive(Clone)]
 struct SharedLogFile(Arc<Mutex<File>>);
@@ -140,7 +241,10 @@ fn init_logging(config: &BotConfig) -> Option<String> {
         None
     };
 
-    let stdout_layer = tracing_subscriber::fmt::layer().with_writer(io::stdout);
+    // Offload stdout writes to a dedicated thread with a bounded queue so a
+    // paused console can never stall the async runtime or block file logging.
+    let stdout_writer = NonBlockingWriter::spawn(io::stdout(), STDOUT_LOG_QUEUE_CAPACITY);
+    let stdout_layer = tracing_subscriber::fmt::layer().with_writer(stdout_writer);
     let file_layer = file_writer.map(|w| {
         tracing_subscriber::fmt::layer()
             .with_ansi(false)
@@ -149,8 +253,8 @@ fn init_logging(config: &BotConfig) -> Option<String> {
 
     tracing_subscriber::registry()
         .with(env_filter)
-        .with(stdout_layer)
         .with(file_layer)
+        .with(stdout_layer)
         .init();
 
     log_path_str
@@ -175,6 +279,8 @@ fn load_or_first_run(path: &Path) -> eyre::Result<BotConfig> {
 
 #[tokio::main]
 async fn main() -> AppExit {
+    disable_windows_quick_edit();
+
     let cfg_path = Path::new(CONFIG_PATH);
     let config = match load_or_first_run(cfg_path) {
         Ok(cfg) => cfg,
@@ -1159,4 +1265,90 @@ fn resolve_nearby_bed(
     let bed_states = BlockStates::from(&*BEDS);
     let found = world.read().find_block(anchor, &bed_states)?;
     (found.center().distance_to(anchor) <= 24.0).then_some(found)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::{
+        Arc, Condvar, Mutex as StdMutex,
+        atomic::{AtomicBool, Ordering},
+    };
+
+    use tracing_subscriber::fmt::MakeWriter;
+
+    use super::NonBlockingWriter;
+
+    struct BlockingWriter {
+        gate: Arc<(StdMutex<bool>, Condvar)>,
+        out: Arc<StdMutex<Vec<u8>>>,
+        started: Arc<AtomicBool>,
+    }
+
+    impl std::io::Write for BlockingWriter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.started.store(true, Ordering::SeqCst);
+            let (lock, cvar) = &*self.gate;
+            let mut open = lock.lock().unwrap();
+            while !*open {
+                open = cvar.wait(open).unwrap();
+            }
+            self.out.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn non_blocking_writer_drops_instead_of_stalling_when_output_blocks() {
+        let gate = Arc::new((StdMutex::new(false), Condvar::new()));
+        let out = Arc::new(StdMutex::new(Vec::new()));
+        let started = Arc::new(AtomicBool::new(false));
+        let writer = NonBlockingWriter::spawn(
+            BlockingWriter {
+                gate: Arc::clone(&gate),
+                out: Arc::clone(&out),
+                started: Arc::clone(&started),
+            },
+            2,
+        );
+
+        // First write blocks inside the background thread once picked up.
+        {
+            let mut w = writer.make_writer();
+            std::io::Write::write_all(&mut w, b"first\n").unwrap();
+        }
+        while !started.load(Ordering::SeqCst) {
+            std::thread::yield_now();
+        }
+
+        // Fill the bounded queue and overflow it; none of these calls may block.
+        for i in 0..10 {
+            let mut w = writer.make_writer();
+            std::io::Write::write_all(&mut w, format!("msg-{i}\n").as_bytes()).unwrap();
+        }
+
+        // Unblock the writer and verify queued lines flush without panicking.
+        {
+            let (lock, cvar) = &*gate;
+            *lock.lock().unwrap() = true;
+            cvar.notify_all();
+        }
+        writer.tx.send(b"last\n".to_vec()).unwrap();
+        drop(writer);
+
+        // Wait briefly for the background thread to drain `last`.
+        for _ in 0..100 {
+            if out.lock().unwrap().ends_with(b"last\n") {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+
+        let written = String::from_utf8(out.lock().unwrap().clone()).unwrap();
+        assert!(written.starts_with("first\n"));
+        assert!(written.ends_with("last\n"));
+    }
 }
